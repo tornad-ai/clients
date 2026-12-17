@@ -20,6 +20,7 @@ impl Home {
             .current_dir(self.0.path())
             .env("TORNAD_HOME", "./home with spaces")
             .env_remove("TORNAD_SOURCE_KEY_FILE")
+            .env("TORNAD_TEST_HANDOFF", "1")
             .args(["--local-only", "--json"])
             .args(args);
         command
@@ -42,6 +43,7 @@ impl Home {
         result["data"].clone()
     }
 
+    #[track_caller]
     fn ready(&self) -> Value {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -51,7 +53,11 @@ impl Home {
                 assert_eq!(status["discoverable"], false);
                 return status;
             }
-            assert_ne!(status["state"], "stopped");
+            if status["state"] == "stopped" {
+                let reason = fs::read_to_string(self.0.path().join("worker-test-result"))
+                    .unwrap_or_default();
+                panic!("worker stopped. Matched error classes: {reason}");
+            }
             assert!(Instant::now() < deadline, "seeder did not become ready");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -216,4 +222,12 @@ fn captured_output_closes_while_the_seeder_keeps_running() {
     assert!(output.status.success());
     let start: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(home.ready()["pid"], start["data"]["pid"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn repeated_windows_handoffs() {
+    for _ in 0..15 {
+        two_downloads_are_reseeded_after_the_original_peer_stops();
+    }
 }
