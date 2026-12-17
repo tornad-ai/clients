@@ -6763,7 +6763,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tornad-catalog"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -6775,7 +6775,7 @@ dependencies = [
 
 [[package]]
 name = "tornad-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -6794,7 +6794,7 @@ dependencies = [
 
 [[package]]
 name = "tornad-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "directories",
@@ -6818,7 +6818,7 @@ dependencies = [
 
 [[package]]
 name = "tornad-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -6834,7 +6834,7 @@ dependencies = [
 
 [[package]]
 name = "tornad-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bao-tree",
  "futures-lite",
@@ -6853,7 +6853,7 @@ dependencies = [
 
 [[package]]
 name = "tornad-studio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "open",
  "rfd",
@@ -8070,7 +8070,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde_json",

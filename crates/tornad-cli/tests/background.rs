@@ -20,7 +20,6 @@ impl Home {
             .current_dir(self.0.path())
             .env("TORNAD_HOME", "./home with spaces")
             .env_remove("TORNAD_SOURCE_KEY_FILE")
-            .env("TORNAD_TEST_HANDOFF", "1")
             .args(["--local-only", "--json"])
             .args(args);
         command
@@ -53,11 +52,7 @@ impl Home {
                 assert_eq!(status["discoverable"], false);
                 return status;
             }
-            if status["state"] == "stopped" {
-                let reason = fs::read_to_string(self.0.path().join("worker-test-result"))
-                    .unwrap_or_default();
-                panic!("worker stopped. Matched error classes: {reason}");
-            }
+            assert_ne!(status["state"], "stopped");
             assert!(Instant::now() < deadline, "seeder did not become ready");
             std::thread::sleep(Duration::from_millis(50));
         }

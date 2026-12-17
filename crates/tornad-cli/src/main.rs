@@ -54,46 +54,7 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
     let service = background::Service::new(&paths);
     let access = match &cli.command {
         Command::SeedWorker { discoverable } => {
-            let result = service.run(paths, cli.local_only, *discoverable).await;
-            #[cfg(debug_assertions)]
-            if cli.local_only && std::env::var_os("TORNAD_TEST_HANDOFF").is_some() {
-                let reason = match &result {
-                    Ok(_) => "clean exit".to_owned(),
-                    Err(error) => {
-                        let description = format!("{error:#}").to_lowercase();
-                        [
-                            "os error 5",
-                            "os error 32",
-                            "os error 33",
-                            "os error 3",
-                            "os error 2",
-                            "in use",
-                            "configuration",
-                            "file",
-                            "sharing",
-                            "database",
-                            "network",
-                            "closed",
-                            "store",
-                            "lock",
-                            "io",
-                            "directory",
-                            "verification",
-                            "persist",
-                            "already open",
-                            "permission",
-                            "missing",
-                            "address",
-                        ]
-                        .into_iter()
-                        .filter(|s| description.contains(s))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                    }
-                };
-                std::fs::write("worker-test-result", reason)?;
-            }
-            return result;
+            return service.run(paths, cli.local_only, *discoverable).await;
         }
         Command::Seed { status: true, .. } => return service.show(cli.json),
         Command::Seed { stop: true, .. } => return service.stop(cli.json).await,
