@@ -2,7 +2,7 @@
 
 # Tornad
 
-[Download a model](#start-here) · [Keep sharing](#keep-sharing) · [Publish a catalog](#publish-a-team-catalog) · [Join a team](#join-a-team) · [Status](docs/implementation-status.md)
+[Download Studio or CLI](https://github.com/tornad-ai/clients/releases) · [Get a model](#start-here) · [Keep sharing](#keep-sharing) · [Publish a catalog](#publish-a-team-catalog) · [Join a team](#join-a-team) · [Status](docs/implementation-status.md)
 
 Search AI model catalogs, download verified files peer-to-peer over iroh, and seed
 them to other users. Catalog sources are independently signed and replaceable;
@@ -13,7 +13,7 @@ Protocol v1 is experimental pending [two-machine validation](docs/network-testin
 
 ## Start here
 
-With Git and Rust, install the CLI from source.
+[Install a native package](docs/releases.md) or build the CLI with Git and Rust.
 
 ```sh
 cargo install --locked --git https://github.com/tornad-ai/clients tornad-cli
@@ -271,12 +271,9 @@ nodes for real transfers. See [protocol](docs/protocol.md), [JSON output](docs/c
 [architecture](docs/architecture.md), [contributing](CONTRIBUTING.md), and [security](SECURITY.md).
 
 CI checks formatting, Clippy, unit/integration tests, MSRV, rustdoc, dependencies,
-and workflows. While private, PR tests run on Linux; main/tag/manual CI includes
-macOS and Windows. Release dispatch builds five target archives and installers
-without publishing. Only a `v*` tag publishes a GitHub release. Release jobs use
-clean builds without restoring CI caches. The release workflow is hand-maintained
-around cargo-dist 0.32; `--allow-dirty` permits its deliberate orchestration changes.
-Do not overwrite it with `dist generate`.
+and workflows. Native CLI and Studio checks run on Linux, macOS and Windows.
+Tagged releases package five native builds of each client with SHA-256 checksums
+and GitHub build attestations. See the [release procedure](docs/releases.md).
 
 Licensed under **MIT OR Apache-2.0**. See LICENSE-MIT and LICENSE-APACHE.
 

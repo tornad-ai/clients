@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, TryLockError},
     path::PathBuf,
-    process::{self, Stdio},
+    process,
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
@@ -86,6 +86,66 @@ fn stopped(json: bool, paused: bool) -> Result<()> {
         text,
         json,
     )
+}
+
+// A detached worker must never keep the caller's pipes open. Redirecting
+// stdio alone on Windows still copies other inheritable handles to the child.
+struct Worker {
+    pid: u32,
+    #[cfg(windows)]
+    child: win_custody::Process,
+    #[cfg(not(windows))]
+    child: process::Child,
+}
+
+impl Worker {
+    #[cfg(windows)]
+    fn spawn(cmd: process::Command) -> Result<Self> {
+        // No inherited handles. DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP.
+        let child = win_custody::Launch::new(cmd.get_program())
+            .args(cmd.get_args())
+            .create_no_window(false)
+            .creation_flags(0x0000_0008 | 0x0000_0200)
+            .spawn()?;
+        Ok(Self {
+            pid: child.pid()?,
+            child,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn spawn(mut cmd: process::Command) -> Result<Self> {
+        use process::Stdio;
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(Self {
+            pid: child.id(),
+            child,
+        })
+    }
+
+    fn exited(&mut self) -> Result<bool> {
+        #[cfg(windows)]
+        let code = self.child.exit_code()?;
+        #[cfg(not(windows))]
+        let code = self.child.try_wait()?;
+        Ok(code.is_some())
+    }
+
+    #[cfg(windows)]
+    fn abort(self) {
+        let _ = self.child.terminate(1);
+        let _ = self.child.wait(Some(WAIT));
+    }
+
+    #[cfg(not(windows))]
+    fn abort(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 pub(crate) struct Service(PathBuf);
@@ -251,31 +311,20 @@ impl Service {
         if discoverable {
             cmd.arg("--discoverable");
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP.
-            cmd.creation_flags(0x0000_0008 | 0x0000_0200);
-        }
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+        let mut child = Worker::spawn(cmd)?;
         // Acknowledge only after the child owns the home. Verification can take
         // minutes, so the 'sharing' transition is reported separately by --status.
         let started = wait_for(|| {
-            if child.try_wait()?.is_some() {
+            if child.exited()? {
                 bail!("background seeder exited; run tornad seed in the foreground for details");
             }
             Ok(self
                 .status()
-                .is_ok_and(|s| s.is_some_and(|s| s.pid == child.id())))
+                .is_ok_and(|s| s.is_some_and(|s| s.pid == child.pid)))
         })
         .await;
         if let Err(e) = started {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.abort();
             return Err(e);
         }
         self.status()?

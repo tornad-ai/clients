@@ -14,15 +14,19 @@ impl Home {
         Self(tempfile::tempdir().unwrap())
     }
 
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_tornad"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tornad"));
+        command
             .current_dir(self.0.path())
             .env("TORNAD_HOME", "./home with spaces")
             .env_remove("TORNAD_SOURCE_KEY_FILE")
             .args(["--local-only", "--json"])
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
     }
 
     fn ok(&self, args: &[&str]) -> Value {
@@ -195,4 +199,21 @@ fn a_locked_home_refuses_to_launch_and_a_later_attempt_can_succeed() {
     drop(client);
     home.ok(&["seed", "--background"]);
     home.ready();
+}
+
+#[test]
+fn captured_output_closes_while_the_seeder_keeps_running() {
+    let home = Home::new();
+    let mut launch = home.command(&["seed", "--background"]);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(launch.output());
+    });
+    let output = receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the background process kept the caller's output pipes open")
+        .unwrap();
+    assert!(output.status.success());
+    let start: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(home.ready()["pid"], start["data"]["pid"]);
 }

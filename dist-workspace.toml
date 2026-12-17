@@ -9,3 +9,6 @@ targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "x86_64-ap
 install-path = "CARGO_HOME"
 install-updater = false
 pr-run-mode = "plan"
+
+# Studio uses native webview libraries and has its own Tauri packaging job.
+precise-builds = true

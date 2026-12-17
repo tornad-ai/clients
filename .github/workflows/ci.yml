@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ['v*']
+  workflow_call:
   pull_request:
   workflow_dispatch:
 permissions:
@@ -32,12 +32,11 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
   test:
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        # macOS bills 10 times and Windows 2 times the Linux minutes on a private repo, so
-        # they run only when started by hand (Actions > CI > Run workflow), before a release.
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -45,7 +44,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.95.0 --profile minimal
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # zizmor: ignore[cache-poisoning]
-      - run: cargo test --locked --workspace --exclude tornad-studio
+      - run: cargo test --locked --workspace --exclude tornad-studio --no-fail-fast
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -72,14 +71,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - run: python3 -m unittest discover -s scripts -p 'test_release.py'
       - run: pipx run --spec zizmor==1.31.1 zizmor --offline .github/workflows
   # The studio needs the webview and tray system libraries, so it builds apart from the CLI
-  # jobs above. Linux only, except on a manual run (macOS bills 10x, Windows 2x).
+  # jobs above.
   studio:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest","macos-latest","windows-latest"]' || '["ubuntu-latest"]') }}
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
