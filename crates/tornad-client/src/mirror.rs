@@ -88,6 +88,7 @@ impl Client {
     ) -> Result<MirrorSummary, Error> {
         let node = Node::restricted(&self.paths.node(), self.local_only).await?;
         let result = async {
+            #[cfg(unix)]
             same_volume(root, &self.paths.node())?;
             let provider: ContentId = node.id().parse()?;
             let done = mirrored(report)?;
@@ -311,17 +312,15 @@ fn hidden(path: &Path) -> bool {
 }
 /// Hard links cannot cross devices, and btrfs gives each subvolume its own. Without this
 /// check, retain_file falls back to copying and a 1.4 TiB tree fills the disk.
+#[cfg(unix)]
 fn same_volume(root: &Path, store: &Path) -> Result<(), Error> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if std::fs::metadata(root)?.dev() != std::fs::metadata(store)?.dev() {
-            return Err(Error::Invalid(format!(
-                "{} and the node store {} are on different volumes; set --home inside the same volume so files are linked, not copied",
-                root.display(),
-                store.display()
-            )));
-        }
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata(root)?.dev() != std::fs::metadata(store)?.dev() {
+        return Err(Error::Invalid(format!(
+            "{} and the node store {} are on different volumes; set --home inside the same volume so files are linked, not copied",
+            root.display(),
+            store.display()
+        )));
     }
     Ok(())
 }
