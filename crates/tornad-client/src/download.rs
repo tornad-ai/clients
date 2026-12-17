@@ -1,0 +1,526 @@
+use crate::{Client, ContentId, Error, Event, Manifest, ModelRef};
+use serde::{Deserialize, Serialize};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+};
+use tokio::io::AsyncReadExt;
+use tornad_catalog::atomic_write;
+use tornad_net::Node;
+
+/// One completed model installation. Registry entries never include partial downloads.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct Installed {
+    /// Immutable content identity.
+    pub id: ContentId,
+    /// Validated manifest.
+    pub manifest: Manifest,
+    /// Absolute directory containing the exported files.
+    pub path: PathBuf,
+    /// Whether tornad owns the directory and may remove it.
+    pub managed: bool,
+    /// Eligible for seeding. An absent value is a legacy installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub shared: Option<bool>,
+}
+
+/// Settings for one verified installation.
+#[derive(Default)]
+pub struct DownloadOptions<'a> {
+    /// Restrict name resolution to this source.
+    pub only: Option<&'a str>,
+    /// Additional direct peers for this transfer.
+    pub from: &'a [String],
+    /// Optional user-owned destination.
+    pub output: Option<&'a Path>,
+    /// Override this content ID's sharing preference. New downloads default to shared.
+    pub shared: Option<bool>,
+}
+
+fn choose_sharing(installed: &[Installed], id: ContentId, requested: Option<bool>) -> bool {
+    requested.unwrap_or_else(|| {
+        !installed
+            .iter()
+            .any(|e| e.id == id && e.shared == Some(false))
+    })
+}
+
+// Multiple exports of the same model use one content-addressed cache.
+fn set_sharing(installed: &mut [Installed], id: ContentId, shared: bool) -> bool {
+    let mut changed = false;
+    for entry in installed
+        .iter_mut()
+        .filter(|e| e.id == id && e.shared != Some(shared))
+    {
+        entry.shared = Some(shared);
+        changed = true;
+    }
+    changed
+}
+
+impl crate::Paths {
+    fn registry_path(&self) -> PathBuf {
+        self.data.join("installed.json")
+    }
+    /// Read the last atomically published registry without interrupting the
+    /// active seeder. As with any snapshot, files can change after the read.
+    pub fn installed(&self) -> Result<Vec<Installed>, Error> {
+        match std::fs::read(self.registry_path()) {
+            Ok(bytes) => {
+                let entries: Vec<Installed> = serde_json::from_slice(&bytes)?;
+                for e in &entries {
+                    if e.manifest.id()? != e.id {
+                        return Err(Error::Invalid(
+                            "installation registry contains an identity mismatch".into(),
+                        ));
+                    }
+                }
+                Ok(entries)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl Client {
+    /// Enumerate completed local installations.
+    pub fn list(&self) -> Result<Vec<Installed>, Error> {
+        self.paths.installed()
+    }
+
+    /// Update all exports of a model without reopening its files or touching other versions.
+    pub fn set_model_sharing(&self, id: ContentId, on: bool) -> Result<(), Error> {
+        let mut installed = self.list()?;
+        if !installed.iter().any(|entry| entry.id == id) {
+            return Err(not_installed());
+        }
+        if set_sharing(&mut installed, id, on) {
+            self.save_installed(&installed)?;
+        }
+        Ok(())
+    }
+
+    fn save_installed(&self, entries: &[Installed]) -> Result<(), Error> {
+        atomic_write(
+            &self.paths.registry_path(),
+            &serde_json::to_vec_pretty(entries)?,
+        )?;
+        Ok(())
+    }
+    /// Download, verify and atomically export a model. Existing directories are never overwritten.
+    pub async fn get(
+        &self,
+        reference: &str,
+        only: Option<&str>,
+        from: &[String],
+        output: Option<&Path>,
+        emit: impl FnMut(Event),
+    ) -> Result<Installed, Error> {
+        self.get_until(reference, only, from, output, std::future::pending(), emit)
+            .await
+    }
+    /// [`get`](Self::get) that stops with [`Error::Cancelled`] once `until` completes.
+    pub async fn get_until(
+        &self,
+        reference: &str,
+        only: Option<&str>,
+        from: &[String],
+        output: Option<&Path>,
+        until: impl Future<Output = ()>,
+        emit: impl FnMut(Event),
+    ) -> Result<Installed, Error> {
+        self.download(
+            reference,
+            DownloadOptions {
+                only,
+                from,
+                output,
+                shared: None,
+            },
+            until,
+            emit,
+        )
+        .await
+    }
+
+    /// Download or recheck an installation and commit its sharing choice in the same registry write.
+    pub async fn download(
+        &self,
+        reference: &str,
+        options: DownloadOptions<'_>,
+        until: impl Future<Output = ()>,
+        mut emit: impl FnMut(Event),
+    ) -> Result<Installed, Error> {
+        let DownloadOptions {
+            only,
+            from,
+            output,
+            shared,
+        } = options;
+        let selector: ModelRef = reference.parse()?;
+        let resolved = self.info(reference, only).map(|detail| detail.0);
+        let (id, source, known, mut providers) = match resolved {
+            Ok(hit) => (
+                hit.id,
+                Some(hit.source),
+                Some(hit.entry.manifest),
+                hit.entry
+                    .providers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+            ),
+            Err(Error::Domain(tornad_core::Error::NotFound)) => match selector {
+                ModelRef::Id(id) if only.is_none() => (id, None, None, vec![]),
+                _ => return Err(tornad_core::Error::NotFound.into()),
+            },
+            Err(e) => return Err(e),
+        };
+        providers.extend_from_slice(from);
+        let mut installed = self.list()?;
+        let shared = choose_sharing(&installed, id, shared);
+        let destination = output.map(std::path::absolute).transpose()?;
+        if let Some(index) = installed
+            .iter()
+            .position(|e| e.id == id && destination.as_ref().is_none_or(|path| path == &e.path))
+        {
+            let entry = &installed[index];
+            verify_directory(&entry.path, &entry.manifest).await?;
+            if set_sharing(&mut installed, id, shared) {
+                self.save_installed(&installed)?;
+            }
+            return Ok(installed[index].clone());
+        }
+        let node = Node::restricted(&self.paths.node(), self.local_only).await?;
+        let work = async {
+            if !self.local_only
+                && from.is_empty()
+                && let Some(alias) = source.as_deref()
+                && let Ok(source) = self.source(alias)
+                && let Ok(Some(pointer)) = self.saved_pointer(source)
+                && let Some(url) = super::report::report_url(&pointer)
+                && let Some(hints) = super::report::hints(&url, id).await
+            {
+                for peer in hints {
+                    if !providers.contains(&peer) {
+                        providers.push(peer);
+                    }
+                }
+            }
+            let manifest = match known {
+                Some(m) => {
+                    if node.import_bytes(&m.bytes()?).await? != id {
+                        return Err(Error::Invalid("catalog manifest identity changed".into()));
+                    }
+                    m
+                }
+                None => {
+                    emit(Event::Started {
+                        name: "manifest".into(),
+                        size: 16 * 1024 * 1024,
+                    });
+                    node.fetch(id, &providers, 16 * 1024 * 1024, |event| {
+                        super::transfer::forward(event, "manifest", &mut emit)
+                    })
+                    .await?;
+                    emit(Event::Finished {
+                        name: "manifest".into(),
+                    });
+                    let bytes = node.read(id, 16 * 1024 * 1024).await?;
+                    let m = Manifest::parse(&bytes)?;
+                    if m.id()? != id || m.bytes()? != bytes {
+                        return Err(Error::Invalid(
+                            "downloaded manifest is not canonical or has the wrong identity".into(),
+                        ));
+                    }
+                    m
+                }
+            };
+            self.check_space(&node, &manifest).await?;
+            let destination = self.destination(&manifest, id, output, &installed)?;
+            if destination.try_exists()? {
+                return Err(Error::Invalid(format!(
+                    "destination {} already exists; select a new directory",
+                    destination.display()
+                )));
+            }
+            let parent = destination
+                .parent()
+                .ok_or_else(|| Error::Invalid("output needs a parent directory".into()))?;
+            // Download into the store first, so a stopped or failed get leaves no directory.
+            super::transfer::download_files(&node, &manifest.files, &providers, &mut emit).await?;
+            std::fs::create_dir_all(parent)?;
+            let staging = tempfile::Builder::new()
+                .prefix(".tornad-")
+                .tempdir_in(parent)?;
+            for file in &manifest.files {
+                let path = staging.path().join(&file.path);
+                node.export_on_volume(file.hash, &path, &parent.join(".tornad-blobs"))
+                    .await?;
+                // Bao already authenticated bytes in the store; only the declared size needs checking.
+                if std::fs::metadata(&path)?.len() != file.size {
+                    return Err(Error::Invalid(format!("wrong file size: {}", file.path)));
+                }
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)?
+                    .sync_all()?;
+            }
+            if destination.try_exists()? {
+                return Err(Error::Invalid(
+                    "destination was created during the download; choose another output".into(),
+                ));
+            }
+            // Files become visible only after the entire model is verified.
+            std::fs::rename(staging.path(), &destination)?;
+            let entry = Installed {
+                id,
+                manifest,
+                path: destination,
+                managed: output.is_none(),
+                shared: Some(shared),
+            };
+            set_sharing(&mut installed, id, shared);
+            installed.retain(|e| e.id != id || e.path != entry.path);
+            installed.push(entry.clone());
+            self.save_installed(&installed)?;
+            Ok::<_, Error>(entry)
+        };
+        // Dropping the work mid-transfer is safe: verified bytes are tagged and the staging
+        // directory removes itself.
+        let result = tokio::select! {
+            result = work => result,
+            () = until => Err(Error::Cancelled),
+        };
+        let shutdown = node.shutdown().await;
+        let entry = result?;
+        shutdown?;
+        Ok(entry)
+    }
+    /// Refuse a download that would fill the disk. Files already complete in the store cost
+    /// nothing more: the export links them instead of copying.
+    async fn check_space(&self, node: &Node, manifest: &Manifest) -> Result<(), Error> {
+        let mut needed = 0;
+        for file in &manifest.files {
+            if !node.has(file.hash).await? {
+                needed += file.size;
+            }
+        }
+        if needed == 0 {
+            return Ok(());
+        }
+        let free = fs4::available_space(self.paths.node())?;
+        if needed.saturating_add(SPARE) > free {
+            return Err(Error::Invalid(format!(
+                "not enough disk space for {}: it needs {}, {} is free and {} stays spare",
+                manifest.name,
+                gigabytes(needed),
+                gigabytes(free),
+                gigabytes(SPARE)
+            )));
+        }
+        Ok(())
+    }
+    fn destination(
+        &self,
+        manifest: &Manifest,
+        id: ContentId,
+        output: Option<&Path>,
+        installed: &[Installed],
+    ) -> Result<PathBuf, Error> {
+        if let Some(path) = output {
+            return Ok(std::path::absolute(path)?);
+        }
+        let root = std::path::absolute(self.paths.data.join("models"))?;
+        let candidate = root.join(super::layout::relative(manifest, id, false));
+        let collision = candidate.try_exists()?
+            || installed.iter().any(|entry| {
+                entry
+                    .path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&candidate.to_string_lossy())
+            });
+        Ok(if collision {
+            root.join(super::layout::relative(manifest, id, true))
+        } else {
+            candidate
+        })
+    }
+    /// Remove an installed model, or what a stopped download left, and free the stored files
+    /// no other installation uses. Explicit -o directories are retained.
+    pub async fn remove(&self, reference: &str) -> Result<Removed, Error> {
+        let selector: ModelRef = reference.parse()?;
+        let entries = self.list()?;
+        let matched: Vec<_> = entries
+            .iter()
+            .filter(|e| match &selector {
+                ModelRef::Id(id) => e.id == *id,
+                ModelRef::Prefix(p) => e.id.to_string().starts_with(p),
+                ModelRef::Name(name, version) => {
+                    e.manifest.name.key() == name.key()
+                        && version.as_ref().is_none_or(|v| e.manifest.version == *v)
+                }
+            })
+            .cloned()
+            .collect();
+        let ids: std::collections::BTreeSet<_> = matched.iter().map(|e| e.id).collect();
+        if ids.len() > 1 {
+            return Err(Error::Invalid(
+                "multiple installed versions match; remove a complete content id".into(),
+            ));
+        }
+        let keep: Vec<_> = entries
+            .into_iter()
+            .filter(|e| !ids.contains(&e.id))
+            .collect();
+        let (id, manifest) = match matched.first() {
+            Some(entry) => (entry.id, entry.manifest.clone()),
+            None => {
+                match self.info(reference, None) {
+                    Ok(detail) => (detail.0.id, detail.0.entry.manifest),
+                    Err(Error::Domain(tornad_core::Error::NotFound)) => match selector {
+                        // A hash-only download: its manifest is in the store, if anywhere.
+                        ModelRef::Id(id) => (id, self.stored_manifest(id).await?),
+                        _ => return Err(not_installed()),
+                    },
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let node = self.paths.node();
+        let mut doomed: Vec<ContentId> = std::iter::once(id)
+            .chain(manifest.files.iter().map(|f| f.hash))
+            .filter(|hash| {
+                !keep
+                    .iter()
+                    .any(|e| e.id == *hash || e.manifest.files.iter().any(|f| f.hash == *hash))
+            })
+            .collect();
+        if matched.is_empty() {
+            // Not installed: only bytes a download left. An export anchor means the file is
+            // shared from a local folder (push, mirror), which remove must not touch.
+            doomed.retain(|hash| !node.join("exports").join(hash.to_string()).exists());
+        }
+        doomed.sort();
+        doomed.dedup();
+        let before = fs4::available_space(&node).unwrap_or(0);
+        for entry in &matched {
+            if entry.managed {
+                let root = std::path::absolute(self.paths.data.join("models"))?;
+                let paths = [
+                    root.join(super::layout::relative(&entry.manifest, entry.id, false)),
+                    root.join(super::layout::relative(&entry.manifest, entry.id, true)),
+                    root.join(entry.id.to_string()), // installations from the original phase 1
+                ];
+                if !paths.contains(&entry.path) {
+                    return Err(Error::Invalid(
+                        "managed installation path does not match its manifest".into(),
+                    ));
+                }
+                if entry.path.try_exists()? {
+                    std::fs::remove_dir_all(&entry.path)?;
+                }
+                prune_empty(&entry.path, &root);
+            }
+        }
+        if !matched.is_empty() {
+            self.save_installed(&keep)?;
+        }
+        if node.join("blobs").exists() {
+            Node::purge(&node, &doomed).await?;
+        }
+        let after = fs4::available_space(&node).unwrap_or(0);
+        Ok(Removed {
+            models: matched,
+            freed: after.saturating_sub(before),
+        })
+    }
+}
+impl Client {
+    async fn stored_manifest(&self, id: ContentId) -> Result<Manifest, Error> {
+        if !self.paths.node().join("blobs").exists() {
+            return Err(not_installed());
+        }
+        let node = Node::restricted(&self.paths.node(), true).await?;
+        let manifest = async {
+            if !node.has(id).await? {
+                return Err(not_installed());
+            }
+            Ok(Manifest::parse(&node.read(id, 16 * 1024 * 1024).await?)?)
+        }
+        .await;
+        node.shutdown().await?;
+        manifest
+    }
+}
+fn not_installed() -> Error {
+    Error::Invalid("model is not installed; run tornad list".into())
+}
+/// Remove the now empty parents of `path`, up to but not including `root`.
+fn prune_empty(path: &Path, root: &Path) {
+    let mut dir = path.parent();
+    while let Some(current) = dir {
+        if current == root || !current.starts_with(root) || std::fs::remove_dir(current).is_err() {
+            break;
+        }
+        dir = current.parent();
+    }
+}
+/// What [`Client::remove`] did.
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Removed {
+    /// Registry entries removed; empty when only a stopped download was cleared.
+    pub models: Vec<Installed>,
+    /// Bytes the disk gained, as the volume reports it.
+    pub freed: u64,
+}
+/// Free space a download leaves untouched, so the system keeps room to work.
+const SPARE: u64 = 1_000_000_000;
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
+pub(crate) async fn verify_directory(path: &Path, manifest: &Manifest) -> Result<(), Error> {
+    for file in &manifest.files {
+        let mut cursor = path.to_path_buf();
+        for part in file.path.split('/') {
+            cursor.push(part);
+            if std::fs::symlink_metadata(&cursor)?.file_type().is_symlink() {
+                return Err(Error::Invalid(
+                    "model directory contains a symbolic link".into(),
+                ));
+            }
+        }
+        verify_file(&cursor, file).await?;
+    }
+    Ok(())
+}
+async fn verify_file(path: &Path, expected: &crate::ModelFile) -> Result<(), Error> {
+    let mut file = tokio::fs::File::open(path).await?;
+    if file.metadata().await?.len() != expected.size {
+        return Err(Error::Invalid(format!(
+            "wrong file size: {}",
+            path.display()
+        )));
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0; 1024 * 1024];
+    loop {
+        let count = file.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    if hasher.finalize().as_bytes() != &expected.hash.bytes() {
+        return Err(Error::Invalid(format!(
+            "file verification failed: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}

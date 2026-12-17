@@ -1,0 +1,232 @@
+use crate::{Client, ContentId, Error, Event, Manifest, ModelRef};
+use std::collections::{BTreeSet, HashSet};
+use std::{future::Future, path::Path, time::Duration};
+use tornad_net::{Node, SourceDiscovery};
+
+impl Client {
+    /// Serve verified shared downloads and this home's publications until cancellation.
+    /// Selectors can narrow installations. Explicitly excluded content IDs remain private.
+    /// A `tornad mirror` report adds its manifests, so peers can resolve the mirrored ids.
+    pub async fn seed(
+        &self,
+        selectors: &[String],
+        report: Option<&Path>,
+        until: impl Future<Output = ()>,
+        emit: impl FnMut(Event),
+    ) -> Result<(), Error> {
+        self.seed_with_discovery(selectors, report, false, until, emit)
+            .await
+    }
+
+    /// Like [Self::seed], optionally consenting to public endpoint listings in indexer reports.
+    pub async fn seed_with_discovery(
+        &self,
+        selectors: &[String],
+        report: Option<&Path>,
+        discoverable: bool,
+        until: impl Future<Output = ()>,
+        mut emit: impl FnMut(Event),
+    ) -> Result<(), Error> {
+        let installed = self.list()?;
+        let excluded: HashSet<_> = installed
+            .iter()
+            .filter(|e| e.shared == Some(false))
+            .map(|e| e.id)
+            .collect();
+        let mut selected = Vec::new();
+        if selectors.is_empty() {
+            selected = installed
+                .into_iter()
+                .filter(|e| e.shared == Some(true) && !excluded.contains(&e.id))
+                .collect();
+        } else {
+            for reference in selectors {
+                let selector: ModelRef = reference.parse()?;
+                let matches: Vec<_> = installed
+                    .iter()
+                    .filter(|e| match &selector {
+                        ModelRef::Id(id) => e.id == *id,
+                        ModelRef::Prefix(prefix) => e.id.to_string().starts_with(prefix),
+                        ModelRef::Name(name, version) => {
+                            e.manifest.name.key() == name.key()
+                                && version.as_ref().is_none_or(|v| e.manifest.version == *v)
+                        }
+                    })
+                    .collect();
+                if matches.len() != 1 {
+                    return Err(Error::Invalid(format!(
+                        "{reference} must identify one installed model"
+                    )));
+                }
+                if excluded.contains(&matches[0].id) {
+                    return Err(Error::Invalid(format!(
+                        "{reference} is private. Use get --seed to share it."
+                    )));
+                }
+                selected.push(matches[0].clone());
+            }
+        }
+        let node = Node::restricted(&self.paths.node(), self.local_only).await?;
+        let service = async {
+            let mut allowed = SharedSet::default();
+            for entry in selected {
+                super::download::verify_directory(&entry.path, &entry.manifest).await?;
+                node.import_bytes(&entry.manifest.bytes()?).await?;
+                for file in &entry.manifest.files {
+                    // verify_directory checked mutable exports. Keep the stable reference
+                    // when present; rebuild a missing cache with a link, never another copy.
+                    if node.fetch(file.hash, &[], file.size, |_| {}).await.is_err() {
+                        node.retain_file(&entry.path.join(&file.path), file.hash)
+                            .await?;
+                    }
+                }
+                allowed.add(entry.id, &entry.manifest);
+            }
+            if let Some(report) = report {
+                for entry in super::mirror::report_entries(report)? {
+                    if !excluded.contains(&entry.manifest.id()?) {
+                        allowed
+                            .add_mirror(&node, &entry.manifest, &mut emit)
+                            .await?;
+                    }
+                }
+            }
+            let mut packets = Vec::new();
+            let mut targets = Vec::new();
+            for source in self.sources().into_iter().filter(|s| s.enabled) {
+                if let Some(pointer) = self.saved_pointer(&source)? {
+                    let snapshot = self
+                        .paths
+                        .snapshots()
+                        .join(format!("{}.sqlite", pointer.catalog));
+                    node.import_file(&snapshot, pointer.catalog).await?;
+                    packets.push((
+                        source.public_key,
+                        std::fs::read(self.paths.packet(&source))?,
+                    ));
+                    allowed.hashes.insert(pointer.catalog);
+                    // A remote catalog cannot grant access to local files. Only a
+                    // locally signed publication with this exact snapshot can do so.
+                    let published_here = self.local_preview(&source, pointer.catalog).is_some();
+                    let mut catalog = BTreeSet::new();
+                    for entry in tornad_catalog::Catalog::open(&snapshot)?.entries()? {
+                        let id = entry.manifest.id()?;
+                        catalog.insert(id);
+                        if published_here
+                            && !excluded.contains(&id)
+                            && !allowed.versions.contains(&id)
+                        {
+                            allowed
+                                .add_mirror(&node, &entry.manifest, &mut emit)
+                                .await?;
+                        }
+                    }
+                    targets.extend(super::report::Target::new(
+                        &pointer,
+                        &catalog,
+                        &allowed.versions,
+                    ));
+                }
+            }
+            node.share(allowed.hashes)?;
+            if !self.local_only {
+                node.online().await;
+            }
+            emit(Event::Serving {
+                id: node.id(),
+                address: node.address()?,
+            });
+            let discovery = if self.local_only {
+                None
+            } else {
+                Some(SourceDiscovery::new()?)
+            };
+            let mut interval = tokio::time::interval(Duration::from_secs(30 * 60));
+            // Indexers count a seeder seen in the last 10 minutes.
+            let mut reports = tokio::time::interval(Duration::from_secs(5 * 60));
+            let http = if self.local_only || targets.is_empty() {
+                None
+            } else {
+                Some(super::publish::http()?)
+            };
+            loop {
+                tokio::select! {
+                    _ = reports.tick(), if http.is_some() => {
+                        let Some(http) = &http else { continue };
+                        let ts = now_ms();
+                        for target in &mut targets {
+                            if let Err(e) = target.report(&node, http, ts, discoverable).await {
+                                emit(Event::Warning { message: e.to_string() });
+                            }
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if let Some(discovery) = &discovery {
+                            for (key, bytes) in &packets {
+                                if let Err(e) = discovery.republish(bytes, *key).await {
+                                    emit(Event::Warning { message: e.to_string() });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        // Shutdown must also interrupt verification of multi-GB exports and relay startup.
+        let result: Result<(), Error> = tokio::select! {
+            biased;
+            _ = until => Ok(()),
+            result = service => result,
+        };
+        let shutdown = node.shutdown().await;
+        result?;
+        shutdown?;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SharedSet {
+    versions: BTreeSet<ContentId>,
+    hashes: HashSet<ContentId>,
+}
+
+impl SharedSet {
+    fn add(&mut self, id: ContentId, manifest: &Manifest) {
+        self.versions.insert(id);
+        self.hashes.insert(id);
+        self.hashes
+            .extend(manifest.files.iter().map(|file| file.hash));
+    }
+
+    // Mirrors store the files first. Authorize the manifest and its files only
+    // when the complete version exists locally.
+    async fn add_mirror(
+        &mut self,
+        node: &Node,
+        manifest: &Manifest,
+        emit: &mut impl FnMut(Event),
+    ) -> Result<(), Error> {
+        for file in &manifest.files {
+            if node.fetch(file.hash, &[], file.size, |_| {}).await.is_err() {
+                emit(Event::Warning {
+                    message: format!(
+                        "{}: {} is unavailable, skipping release",
+                        manifest.name, file.path
+                    ),
+                });
+                return Ok(());
+            }
+        }
+        let id = node.import_bytes(&manifest.bytes()?).await?;
+        self.add(id, manifest);
+        Ok(())
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}

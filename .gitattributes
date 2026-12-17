@@ -1,0 +1,2 @@
+# Tests read docs/protocol.md byte for byte; keep LF on Windows checkouts too.
+* text=auto eol=lf

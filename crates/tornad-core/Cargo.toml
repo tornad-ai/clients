@@ -1,0 +1,30 @@
+[package]
+name = "tornad-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core layer for the tornad peer-to-peer model client"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_json_canonicalizer.workspace = true
+thiserror.workspace = true
+
+ts-rs = { workspace = true, optional = true }
+url.workspace = true
+icu_properties.workspace = true
+
+[dev-dependencies]
+proptest = "1.9"
+
+[features]
+ts = ["dep:ts-rs"]

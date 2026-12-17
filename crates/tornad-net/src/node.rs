@@ -1,0 +1,756 @@
+use crate::{Error, identity, network};
+use futures_lite::StreamExt;
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, address_lookup::memory::MemoryLookup, endpoint::presets,
+    protocol::Router,
+};
+use iroh_blobs::{
+    BlobsProtocol, Hash,
+    api::{
+        blobs::{AddPathOptions, BlobStatus, ExportMode, ExportOptions, ImportMode},
+        downloader::{DownloadProgressItem, Downloader},
+    },
+    store::{GcConfig, ProtectOutcome, fs::FsStore, fs::options::Options},
+    util::connection_pool,
+};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::io::AsyncReadExt;
+use tornad_core::ContentId;
+
+/// Time without new verified bytes, across attempts, before fetch gives up.
+const PATIENCE: Duration = Duration::from_secs(120);
+/// Silence that abandons one attempt; QUIC itself timed out a dead peer after 30 s.
+const STALL: Duration = Duration::from_secs(30);
+
+/// Highest verified byte count of a fetch, and when it last grew.
+struct Seen {
+    bytes: u64,
+    at: Instant,
+}
+
+/// Transport events, with no presentation assumptions.
+#[derive(Clone, Debug)]
+pub enum Transfer {
+    /// Absolute number of verified bytes available in the current blob.
+    Progress(u64),
+    /// Blob was already complete locally.
+    Cached,
+}
+/// A persistent blob store and endpoint. Call shutdown to flush and close it.
+pub struct Node {
+    router: Router,
+    pub(crate) store: FsStore,
+    addresses: MemoryLookup,
+    exports: PathBuf,
+    pub(crate) sharing: Option<crate::sharing::Sharing>,
+}
+impl Node {
+    /// Open a stable identity and store. Local-only mode disables relays and public discovery.
+    pub async fn open(root: &Path, local_only: bool) -> Result<Self, Error> {
+        Self::open_with_policy(root, local_only, None).await
+    }
+
+    /// Open with incoming transfers denied until the validated shared set is ready.
+    pub async fn restricted(root: &Path, local_only: bool) -> Result<Self, Error> {
+        Self::open_with_policy(root, local_only, Some(Default::default())).await
+    }
+
+    /// Authorize exactly these verified hashes for the lifetime of this node.
+    pub fn share(&self, hashes: HashSet<ContentId>) -> Result<(), Error> {
+        self.sharing
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("unrestricted node".into()))?
+            .activate(hashes)
+    }
+
+    async fn open_with_policy(
+        root: &Path,
+        local_only: bool,
+        sharing: Option<crate::sharing::Sharing>,
+    ) -> Result<Self, Error> {
+        std::fs::create_dir_all(root)?;
+        let key = identity::load_or_create(&root.join("node.key"))?;
+        let addresses = MemoryLookup::new();
+        let builder = if local_only {
+            Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .map_err(network)?
+        } else {
+            Endpoint::builder(presets::N0)
+                .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder())
+        };
+        let endpoint = builder
+            .secret_key(key)
+            .address_lookup(addresses.clone())
+            .bind()
+            .await
+            .map_err(network)?;
+        let store = match FsStore::load(root.join("blobs")).await {
+            Ok(s) => s,
+            Err(e) => {
+                endpoint.close().await;
+                return Err(network(e));
+            }
+        };
+        let protocol = BlobsProtocol::new(&store, sharing.as_ref().map(|s| s.intercept()));
+        let router = Router::builder(endpoint)
+            .accept(iroh_blobs::ALPN, protocol)
+            .spawn();
+        Ok(Self {
+            sharing,
+            router,
+            store,
+            addresses,
+            exports: std::path::absolute(root.join("exports"))?,
+        })
+    }
+    /// Ed25519 signature by this node's key; its public key is the endpoint id.
+    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
+        self.router.endpoint().secret_key().sign(message).to_bytes()
+    }
+    /// Public endpoint key, in hexadecimal.
+    pub fn id(&self) -> String {
+        self.router.endpoint().id().to_string()
+    }
+    /// Portable endpoint address for direct/local connections without public discovery.
+    pub fn address(&self) -> Result<String, Error> {
+        serde_json::to_string(&self.router.endpoint().addr()).map_err(network)
+    }
+    /// Wait briefly for relay/address publication before displaying a seed address.
+    pub async fn online(&self) {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(10), self.router.endpoint().online()).await;
+    }
+    /// Add verified bytes and retain them across restarts.
+    pub async fn import_bytes(&self, bytes: &[u8]) -> Result<ContentId, Error> {
+        let tag = self.store.blobs().add_slice(bytes).await.map_err(network)?;
+        let id = ContentId::from_bytes(*tag.hash.as_bytes());
+        self.store
+            .tags()
+            .set(id.to_string(), tag.hash)
+            .await
+            .map_err(network)?;
+        Ok(id)
+    }
+    /// Copy a file into the store, checking its expected identity.
+    pub async fn import_file(&self, path: &Path, expected: ContentId) -> Result<(), Error> {
+        let tag = self
+            .store
+            .blobs()
+            .add_path(std::path::absolute(path)?)
+            .await
+            .map_err(network)?;
+        if tag.hash.as_bytes() != &expected.bytes() {
+            return Err(Error::Invalid(format!(
+                "file hash mismatch: {}",
+                path.display()
+            )));
+        }
+        self.store
+            .tags()
+            .set(expected.to_string(), tag.hash)
+            .await
+            .map_err(network)?;
+        Ok(())
+    }
+    /// Retain an immutable local file through a stable hard link, verifying its hash.
+    /// Unlike import_file, subsequent in-place changes affect the cache. Callers must
+    /// treat the source as immutable; removing or renaming it is safe.
+    pub async fn retain_file(&self, path: &Path, expected: ContentId) -> Result<(), Error> {
+        let anchor = self.exports.join(expected.to_string());
+        std::fs::create_dir_all(&self.exports)?;
+        let created = match std::fs::hard_link(path, &anchor) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) if e.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 }) => {
+                // Cross-volume retention necessarily owns a separate payload on this volume.
+                self.import_file(path, expected).await?;
+                return self.export_anchor(expected, &anchor).await;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let result = async {
+            let tag = self
+                .store
+                .blobs()
+                .add_path_with_opts(AddPathOptions {
+                    path: anchor.clone(),
+                    mode: ImportMode::TryReference,
+                    format: iroh_blobs::BlobFormat::Raw,
+                })
+                .await
+                .map_err(network)?;
+            if tag.hash.as_bytes() != &expected.bytes() {
+                return Err(Error::Invalid("retained file hash mismatch".into()));
+            }
+            self.store
+                .tags()
+                .set(expected.to_string(), tag.hash)
+                .await
+                .map_err(network)?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() && created {
+            let _ = std::fs::remove_file(anchor);
+        }
+        result
+    }
+    /// Fetch a verified raw blob with persistent partial-download protection and provider fallback.
+    pub async fn fetch(
+        &self,
+        id: ContentId,
+        from: &[String],
+        limit: u64,
+        emit: impl FnMut(Transfer),
+    ) -> Result<(), Error> {
+        self.fetch_within(id, from, limit, emit, PATIENCE).await
+    }
+    async fn fetch_within(
+        &self,
+        id: ContentId,
+        from: &[String],
+        limit: u64,
+        mut emit: impl FnMut(Transfer),
+        patience: Duration,
+    ) -> Result<(), Error> {
+        let hash = Hash::from_bytes(id.bytes());
+        if let BlobStatus::Complete { size } =
+            self.store.blobs().status(hash).await.map_err(network)?
+        {
+            if size > limit {
+                return Err(Error::Invalid(
+                    "cached blob exceeds declared size limit".into(),
+                ));
+            }
+            emit(Transfer::Cached);
+            return Ok(());
+        }
+        let mut providers = Vec::new();
+        for value in from {
+            let peer: EndpointId = if value.starts_with('{') {
+                let addr: EndpointAddr = serde_json::from_str(value).map_err(network)?;
+                let peer = addr.id;
+                self.addresses.add_endpoint_info(addr);
+                peer
+            } else {
+                value.parse().map_err(network)?
+            };
+            if peer != self.router.endpoint().id() {
+                providers.push(peer);
+            }
+        }
+        if providers.is_empty() {
+            return Err(Error::Invalid("no remote provider; use --from <endpoint-id> (or a different --home for a second local node)".into()));
+        }
+        // Persistent before download: interrupted blobs remain available for resume.
+        self.store
+            .tags()
+            .set(id.to_string(), hash)
+            .await
+            .map_err(network)?;
+        // A network change can leave the connection stalled or dead; a fresh attempt resumes
+        // from the verified bytes already stored. Give up once nothing new arrives for a while.
+        let mut seen = Seen {
+            bytes: 0,
+            at: Instant::now(),
+        };
+        let mut pause = Duration::from_secs(1);
+        loop {
+            let before = seen.bytes;
+            let Err(e) = self
+                .attempt(hash, &providers, limit, &mut seen, &mut emit)
+                .await?
+            else {
+                return Ok(());
+            };
+            if seen.bytes > before {
+                pause = Duration::from_secs(1);
+            }
+            if seen.at.elapsed() >= patience {
+                return Err(e);
+            }
+            tracing::warn!(%id, error = %e, "download interrupted; retrying");
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(8));
+        }
+    }
+    /// One download pass with a fresh connection pool, so a stalled connection is not reused.
+    /// The outer error is final; the inner one is worth another attempt.
+    async fn attempt(
+        &self,
+        hash: Hash,
+        providers: &[EndpointId],
+        limit: u64,
+        seen: &mut Seen,
+        emit: &mut impl FnMut(Transfer),
+    ) -> Result<Result<(), Error>, Error> {
+        // The pool's 1 s default dropped every relayed provider: with UDP blocked, lookup
+        // plus handshake over the relay took 1 to 2 s.
+        let downloader = Downloader::new_with_opts(
+            &self.store,
+            self.router.endpoint(),
+            connection_pool::Options {
+                connect_timeout: Duration::from_secs(20),
+                ..Default::default()
+            },
+        );
+        let mut stream = downloader
+            .download(hash, providers.to_vec())
+            .stream()
+            .await
+            .map_err(network)?;
+        loop {
+            let Ok(item) = tokio::time::timeout(STALL, stream.next()).await else {
+                return Ok(Err(Error::Invalid(
+                    "download stalled for 30 seconds; retry to resume".into(),
+                )));
+            };
+            match item {
+                Some(DownloadProgressItem::Progress(bytes)) => {
+                    if bytes > limit {
+                        return Err(Error::Invalid(
+                            "download exceeds its declared size limit".into(),
+                        ));
+                    }
+                    if bytes > seen.bytes {
+                        *seen = Seen {
+                            bytes,
+                            at: Instant::now(),
+                        };
+                    }
+                    emit(Transfer::Progress(bytes));
+                }
+                Some(DownloadProgressItem::Error(e)) => return Ok(Err(network(e))),
+                Some(DownloadProgressItem::DownloadError) => {
+                    return Ok(Err(Error::Invalid(
+                        "all providers failed; retry to resume".into(),
+                    )));
+                }
+                None => break,
+                _ => {}
+            }
+        }
+        if !self.store.blobs().has(hash).await.map_err(network)? {
+            return Ok(Err(Error::Invalid(
+                "transfer ended before the blob was complete; retry to resume".into(),
+            )));
+        }
+        Ok(Ok(()))
+    }
+    /// Read bounded metadata; never load large model weights into memory.
+    pub async fn read(&self, id: ContentId, limit: u64) -> Result<Vec<u8>, Error> {
+        let reader = self.store.blobs().reader(Hash::from_bytes(id.bytes()));
+        let mut bytes = Vec::new();
+        reader
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() as u64 > limit {
+            return Err(Error::Invalid("metadata exceeds its size limit".into()));
+        }
+        Ok(bytes)
+    }
+    /// Export verified bytes without duplicating their storage on the same filesystem.
+    ///
+    /// Iroh references a stable cache anchor; the caller receives a hard link which can
+    /// be renamed or removed without invalidating the store. Never modify these files
+    /// in place. Cross-volume exports use an adjacent anchor and iroh's copy fallback.
+    pub async fn export(&self, id: ContentId, path: &Path) -> Result<(), Error> {
+        let path = std::path::absolute(path)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| Error::Invalid("export needs a parent".into()))?;
+        std::fs::create_dir_all(parent)?;
+        let anchor = self.exports.join(id.to_string());
+        self.export_anchor(id, &anchor).await?;
+        std::fs::hard_link(&anchor, &path)?;
+        Ok(())
+    }
+    /// Link a verified blob into a staging path, using a stable anchor on the output volume.
+    /// The anchor directory must outlive the staging directory and completed installation.
+    pub async fn export_on_volume(
+        &self,
+        id: ContentId,
+        path: &Path,
+        cache: &Path,
+    ) -> Result<(), Error> {
+        match self.export(id, path).await {
+            Ok(()) => Ok(()),
+            Err(Error::Io(e)) if e.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 }) => {
+                let anchor = std::path::absolute(cache.join(id.to_string()))?;
+                self.export_anchor(id, &anchor).await?;
+                std::fs::hard_link(anchor, path)?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+    async fn export_anchor(&self, id: ContentId, target: &Path) -> Result<(), Error> {
+        if target.try_exists()? {
+            if !std::fs::symlink_metadata(target)?.is_file() {
+                return Err(Error::Invalid(
+                    "export cache anchor is not a regular file".into(),
+                ));
+            }
+            return Ok(());
+        }
+        self.store
+            .blobs()
+            .export_with_opts(ExportOptions {
+                hash: Hash::from_bytes(id.bytes()),
+                mode: ExportMode::TryReference,
+                target: target.to_path_buf(),
+            })
+            .await
+            .map_err(network)?;
+        Ok(())
+    }
+    /// Whether the blob is complete in the local store.
+    pub async fn has(&self, id: ContentId) -> Result<bool, Error> {
+        let hash = Hash::from_bytes(id.bytes());
+        let status = self.store.blobs().status(hash).await.map_err(network)?;
+        Ok(matches!(status, BlobStatus::Complete { .. }))
+    }
+    /// Delete these blobs, complete or partial, from the store at `root` with their tags and
+    /// export anchors, so their bytes leave the disk. Other blobs are untouched.
+    ///
+    /// iroh-blobs deletes only through garbage collection, so one collection runs with every
+    /// other blob protected. Open no node on `root` meanwhile.
+    pub async fn purge(root: &Path, ids: &[ContentId]) -> Result<(), Error> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let doomed: HashSet<Hash> = ids.iter().map(|id| Hash::from_bytes(id.bytes())).collect();
+        let keep: Arc<OnceLock<HashSet<Hash>>> = Arc::default();
+        let done = Arc::new(AtomicBool::new(false));
+        let (protect, finished) = (keep.clone(), done.clone());
+        let blobs = root.join("blobs");
+        let mut options = Options::new(&blobs);
+        options.gc = Some(GcConfig {
+            interval: Duration::from_millis(100),
+            add_protected: Some(Arc::new(move |live: &mut HashSet<Hash>| {
+                // Until the other blobs are listed, nothing may be collected. Once the purge
+                // is done, later runs would only race the store shutting down.
+                let outcome = match protect.get() {
+                    Some(_) if finished.load(Ordering::Relaxed) => ProtectOutcome::Abort,
+                    Some(keep) => {
+                        live.extend(keep.iter().copied());
+                        ProtectOutcome::Continue
+                    }
+                    None => ProtectOutcome::Abort,
+                };
+                Box::pin(std::future::ready(outcome))
+            })),
+        });
+        let store = FsStore::load_with_opts(blobs.join("blobs.db"), options)
+            .await
+            .map_err(network)?;
+        let result = async {
+            // Imports also leave `auto-…` tags, so match tags by hash, not by name.
+            let mut doomed_tags = Vec::new();
+            let mut tags = store.tags().list().await.map_err(network)?;
+            while let Some(tag) = tags.next().await {
+                let tag = tag.map_err(network)?;
+                if doomed.contains(&tag.hash) {
+                    doomed_tags.push(tag.name);
+                }
+            }
+            for name in doomed_tags {
+                store.tags().delete(name).await.map_err(network)?;
+            }
+            let others = store
+                .blobs()
+                .list()
+                .hashes()
+                .await
+                .map_err(network)?
+                .into_iter()
+                .filter(|hash| !doomed.contains(hash))
+                .collect();
+            let _ = keep.set(others);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            for hash in &doomed {
+                while !matches!(
+                    store.blobs().status(*hash).await.map_err(network)?,
+                    BlobStatus::NotFound
+                ) {
+                    if Instant::now() > deadline {
+                        return Err(Error::Invalid(
+                            "the blob store did not release the files in time".into(),
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            store.sync_db().await.map_err(network)
+        }
+        .await;
+        let shutdown = store.shutdown().await.map_err(network);
+        result?;
+        shutdown?;
+        // Referenced exports point at these anchors; the store never deletes external files.
+        for id in ids {
+            match std::fs::remove_file(root.join("exports").join(id.to_string())) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    /// Stop accepting connections and flush the persistent store.
+    pub async fn shutdown(self) -> Result<(), Error> {
+        // BlobsProtocol shuts down and flushes its store when the router stops.
+        self.router.shutdown().await.map_err(network)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn referenced_export_survives_rename_restart_and_removal_without_payload_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("node");
+        let stage = home.path().join("staging");
+        let final_dir = home.path().join("installed");
+        let bytes = vec![17; 4 * 1024 * 1024];
+        let node = Node::open(&root, true).await.unwrap();
+        let id = node.import_bytes(&bytes).await.unwrap();
+        node.export(id, &stage.join("model.bin")).await.unwrap();
+        std::fs::rename(&stage, &final_dir).unwrap();
+        node.shutdown().await.unwrap();
+        let anchor = root.join("exports").join(id.to_string());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let cache = std::fs::metadata(&anchor).unwrap();
+            let export = std::fs::metadata(final_dir.join("model.bin")).unwrap();
+            assert_eq!((cache.dev(), cache.ino()), (export.dev(), export.ino()));
+        }
+        fn large_files(root: &Path) -> usize {
+            std::fs::read_dir(root)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    let meta = e.metadata().unwrap();
+                    if meta.is_dir() {
+                        large_files(&e.path())
+                    } else {
+                        usize::from(meta.len() >= 4 * 1024 * 1024)
+                    }
+                })
+                .sum()
+        }
+        // The iroh store retains only metadata/outboards; the anchor is the sole payload inode.
+        assert_eq!(large_files(&root.join("blobs")), 0);
+        assert_eq!(large_files(&root.join("exports")), 1);
+        std::fs::remove_dir_all(final_dir).unwrap();
+        let node = Node::open(&root, true).await.unwrap();
+        assert_eq!(node.read(id, bytes.len() as u64).await.unwrap(), bytes);
+        node.export(id, &home.path().join("again.bin"))
+            .await
+            .unwrap();
+        node.shutdown().await.unwrap();
+        assert!(anchor.exists());
+    }
+    #[tokio::test]
+    async fn two_local_nodes_transfer_and_reuse_verified_bytes() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let a = tempfile::tempdir().unwrap();
+            let b = tempfile::tempdir().unwrap();
+            let seed = Node::open(a.path(), true).await.unwrap();
+            let receiver = Node::open(b.path(), true).await.unwrap();
+            assert!(
+                seed.router
+                    .endpoint()
+                    .addr()
+                    .ip_addrs()
+                    .all(|addr| addr.ip().is_loopback())
+            );
+            let bytes = vec![42; 256 * 1024];
+            let id = seed.import_bytes(&bytes).await.unwrap();
+            receiver
+                .fetch(id, &[seed.address().unwrap()], bytes.len() as u64, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(receiver.read(id, bytes.len() as u64).await.unwrap(), bytes);
+            let mut cached = false;
+            receiver
+                .fetch(id, &[], bytes.len() as u64, |e| {
+                    cached = matches!(e, Transfer::Cached)
+                })
+                .await
+                .unwrap();
+            assert!(cached);
+            assert!(receiver.read(id, 10).await.is_err());
+            receiver.shutdown().await.unwrap();
+            seed.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn fetch_waits_for_a_slow_handshake() {
+        use iroh::protocol::ProtocolHandler;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let store = iroh_blobs::store::mem::MemStore::new();
+            let bytes = vec![9; 64 * 1024];
+            let tag = store.blobs().add_slice(&bytes).await.unwrap();
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .unwrap()
+                .alpns(vec![iroh_blobs::ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let addr = serde_json::to_string(&endpoint.addr()).unwrap();
+            let protocol = BlobsProtocol::new(&store, None);
+            let server = tokio::spawn({
+                let endpoint = endpoint.clone();
+                async move {
+                    // Delaying the accept holds the handshake, as a relay round trip does.
+                    let incoming = endpoint.accept().await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    protocol.accept(incoming.await.unwrap()).await.unwrap();
+                }
+            });
+            let b = tempfile::tempdir().unwrap();
+            let receiver = Node::open(b.path(), true).await.unwrap();
+            let id = ContentId::from_bytes(*tag.hash.as_bytes());
+            receiver
+                .fetch(id, &[addr], bytes.len() as u64, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(receiver.read(id, bytes.len() as u64).await.unwrap(), bytes);
+            receiver.shutdown().await.unwrap();
+            server.abort();
+            endpoint.close().await;
+        })
+        .await
+        .unwrap();
+    }
+    /// Serve a blob on a bare endpoint, closing the first `drop` connections before the request.
+    async fn flaky_provider(
+        bytes: &[u8],
+        drop: usize,
+    ) -> (String, ContentId, tokio::task::JoinHandle<usize>) {
+        use iroh::protocol::ProtocolHandler;
+        let store = iroh_blobs::store::mem::MemStore::new();
+        let tag = store.blobs().add_slice(bytes).await.unwrap();
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .alpns(vec![iroh_blobs::ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let addr = serde_json::to_string(&endpoint.addr()).unwrap();
+        let server = tokio::spawn(async move {
+            let protocol = BlobsProtocol::new(&store, None);
+            let mut accepted = 0;
+            while let Some(incoming) = endpoint.accept().await {
+                let Ok(conn) = incoming.await else { continue };
+                accepted += 1;
+                if accepted <= drop {
+                    conn.close(0u32.into(), b"network changed");
+                } else {
+                    let _ = protocol.accept(conn).await;
+                    break;
+                }
+            }
+            accepted
+        });
+        (addr, ContentId::from_bytes(*tag.hash.as_bytes()), server)
+    }
+    #[tokio::test]
+    async fn fetch_resumes_after_a_dropped_connection() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let bytes = vec![5; 256 * 1024];
+            let (addr, id, server) = flaky_provider(&bytes, 1).await;
+            let b = tempfile::tempdir().unwrap();
+            let receiver = Node::open(b.path(), true).await.unwrap();
+            receiver
+                .fetch(id, &[addr], bytes.len() as u64, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(receiver.read(id, bytes.len() as u64).await.unwrap(), bytes);
+            assert_eq!(server.await.unwrap(), 2);
+            receiver.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn fetch_gives_up_when_attempts_bring_nothing() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let bytes = vec![6; 64 * 1024];
+            let (addr, id, server) = flaky_provider(&bytes, usize::MAX).await;
+            let b = tempfile::tempdir().unwrap();
+            let receiver = Node::open(b.path(), true).await.unwrap();
+            let started = Instant::now();
+            assert!(
+                receiver
+                    .fetch_within(
+                        id,
+                        &[addr],
+                        bytes.len() as u64,
+                        |_| {},
+                        Duration::from_secs(3)
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(started.elapsed() < Duration::from_secs(10));
+            server.abort();
+            receiver.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod restricted_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_peer_cannot_read_or_prove_an_unlisted_cached_blob() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let sender = Node::restricted(home.path(), true).await.unwrap();
+        let receiver = Node::restricted(other.path(), true).await.unwrap();
+        let available = sender.import_bytes(b"shared").await.unwrap();
+        let private = sender.import_bytes(b"excluded").await.unwrap();
+        let peers = [sender.address().unwrap()];
+        sender.share(HashSet::from([available])).unwrap();
+        receiver
+            .fetch_within(available, &peers, 64, |_| {}, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(receiver.read(available, 64).await.unwrap(), b"shared");
+        assert!(
+            receiver
+                .fetch_within(private, &peers, 64, |_| {}, Duration::ZERO)
+                .await
+                .is_err()
+        );
+        assert!(!receiver.has(private).await.unwrap());
+        assert!(sender.prove(private, 0).await.is_err());
+        assert!(sender.prove(available, 0).await.is_ok());
+        receiver.shutdown().await.unwrap();
+        sender.shutdown().await.unwrap();
+    }
+}

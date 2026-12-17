@@ -1,0 +1,9 @@
+target
+node_modules
+**/dist
+packages/ui/src/generated
+Cargo.lock
+PLAN.md
+*.md
+.github
+pnpm-lock.yaml

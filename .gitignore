@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.snap.new
+.DS_Store
+node_modules/
+packages/*/dist/
+coverage/
+apps/*/dist/
+apps/studio/src-tauri/gen/

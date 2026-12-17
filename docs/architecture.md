@@ -1,0 +1,81 @@
+# Architecture
+
+Dependencies flow from CLI to client, from client to catalog and net, and from
+those crates to core. The client may use core directly. No lower layer imports a
+frontend. Core has no filesystem access, sockets, async runtime, or terminal API.
+
+- tornad-core: identifiers, canonical manifests, signatures, source rules.
+- tornad-catalog: SQLite snapshots, search and durable catalog replacement.
+- tornad-net: iroh endpoint and blob store, pkarr source discovery.
+- tornad-client: use cases, configuration, installation registry, typed events.
+- tornad-cli: arguments, interactive choices, progress and JSON rendering.
+
+Tornad Studio is the Tauri client for the shared Rust use cases. Cancellation belongs to the
+caller; transport and storage objects provide explicit graceful shutdown.
+
+## Background seeding
+
+Both Studio and the CLI call the same cancellable client service. Closing the
+Studio window leaves its Rust task running. A verified CLI download starts
+or reuses the background seeder by default. It detaches from the
+terminal, uses the same home and network mode and holds the normal client lock
+while serving. Studio and the CLI worker are alternative owners of a store.
+
+The CLI coordinates via OS file locks in `data/seeder`. The control lock
+serializes starts and stops. A worker lock establishes liveness even when a
+stale status file survives a crash. Status is atomically replaced, and its PID
+never authorizes a signal. A foreground operation holds the request lock,
+waits for the worker to flush iroh and release the turn lock, then takes
+that lock before opening the client. A crash releases the locks. The worker
+watches the stop lock both while sharing and while waiting for a turn.
+Inspection of the atomic installation registry bypasses this handoff.
+
+The registry stores the sharing choice in the same atomic write as each
+installation. Every export of an ID uses the same choice. A missing flag
+means a legacy download. It stays out of automatic seeding until selected or
+downloaded again. The CLI pause marker in `data/seeder/paused` survives worker
+shutdown. Explicit resume clears it after startup. Studio keeps its own
+application pause in the home configuration.
+
+The client opens iroh nodes with an empty incoming allowlist. Seeding verifies
+selected installations, adds complete publications signed by this home,
+explicit mirror reports and enabled catalog snapshots, then activates the
+allowed hashes once. Remote catalog entries alone grant no access to blobs.
+The provider rejects batch requests and hash sequences, checks individual
+reads and observations and limits seeder proofs to authorized hashes. The
+registry and catalogs are never queried in the request handler.
+
+## Installation storage
+
+Managed paths are `data/models/<namespace>/<model>/<version>/`. Namespace and
+model use the case-folded lookup spelling. Version labels retain case; unsafe
+bytes use percent encoding, device names/trailing dots are escaped, and long
+encoded labels get a BLAKE3 suffix. A conflicting path (including a case-only
+version difference) receives `--<full-content-id>`. The registry retains the id,
+manifest and exact path. Existing hash-only installations remain removable.
+
+The filesystem store exports with iroh-blobs `ExportMode::TryReference` into a
+stable `data/node/exports/<blob-hash>` anchor, then hard-links that inode into the
+staging tree. Thus atomic directory rename, removal and restart do not invalidate
+iroh's external reference, and the store and installation do not contain two
+payload copies. Small inline blobs may still be duplicated by iroh. Hard links
+require a filesystem supporting them (APFS, ext4, NTFS); in-place edits affect the
+cache too, so model weights must be treated as immutable.
+
+For an output on another volume, iroh exports a second stable anchor under
+`<output-parent>/.tornad-blobs/` using its own copy/reflink fallback. The staging
+link is on that volume. This case necessarily retains one copy per volume;
+`remove` deletes the blobs and `exports/` anchors no remaining installation uses;
+iroh-blobs deletes only through garbage collection, so one run protects every other
+blob. Anchors on another volume stay with the user-owned output they serve. No manual fallback silently doubles same-volume storage.
+
+Four blobs download concurrently. Each progress event names its file; events
+for that file follow `started`, monotonic `progress` or `cached`, then `finished`.
+`finished` means transport verification completed; the installation is published
+only after all exports pass size checks. Fresh verified exports are not rehashed.
+Reusing an existing user-visible installation still hashes it: this catches
+same-size in-place edits since the preceding command. Seeding also validates
+user-visible files before serving them.
+
+Third-party logs default to `error`, tornad diagnostics to `warn`; `-v` enables
+third-party `info`/`warn` diagnostics and `-vv` enables `debug`.

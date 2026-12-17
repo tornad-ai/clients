@@ -1,0 +1,219 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { beforeEach, expect, test, vi } from 'vitest';
+import type { Installed, SearchHit } from '@tornad/ui';
+import App from '../src/App.svelte';
+import { api } from '../src/lib/api';
+
+vi.mock('../src/lib/api', () => ({
+  api: {
+    invitation: async () => null,
+    onInvite: async () => () => {},
+    onEvent: async () => () => {},
+    onStatus: async () => () => {},
+    onVerification: async () => () => {},
+    status: async () => ({
+      sharing: true,
+      serving: null,
+      error: null,
+      local_only: true,
+    }),
+    search: vi.fn(),
+    installed: vi.fn(),
+    sources: async () =>
+      ['first', 'second'].map((name, i) => ({
+        name,
+        info: {},
+        enabled: true,
+        priority: i,
+        sequence: 1,
+      })),
+    seeders: async () => null,
+    install: vi.fn(),
+    remove: vi.fn(),
+    info: vi.fn(),
+    openFolder: vi.fn(),
+    setModelSharing: vi.fn(),
+  },
+}));
+
+const hit = (source: string, id: string, name = 'team/Sketch'): SearchHit => ({
+  source,
+  id,
+  source_info: {
+    name: null,
+    homepage: null,
+    ping_url: null,
+    takedown_url: null,
+  },
+  publisher: null,
+  entry: {
+    manifest: {
+      v: 1,
+      name,
+      version: '1',
+      license: 'mit',
+      description: '',
+      files: [{ path: 'sample.json', hash: 'a'.repeat(64), size: 30 }],
+    },
+    metadata: null,
+    providers: [],
+    published: 1,
+  },
+});
+const first = hit('first', '1'.repeat(64));
+const second = hit('second', '2'.repeat(64));
+const installation: Installed = {
+  id: second.id,
+  manifest: second.entry.manifest,
+  path: '/test/Sketch',
+  managed: true,
+};
+const button = (name: string | RegExp) => screen.findByRole('button', { name });
+const click = async (name: string | RegExp) =>
+  fireEvent.click(await button(name));
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.resetAllMocks();
+  vi.mocked(api.installed).mockResolvedValue([]);
+  vi.mocked(api.search).mockImplementation(async (_query, source) =>
+    source === 'second' ? [second] : [first],
+  );
+});
+
+test('scoped Get pins the selected version even when the name is shadowed', async () => {
+  vi.mocked(api.install).mockResolvedValue(installation);
+  render(App);
+  await click('second');
+  expect(await screen.findByRole('heading', { name: 'second' })).toBeTruthy();
+  await waitFor(() => expect(api.search).toHaveBeenCalledWith('', 'second'));
+  await click('Get team/Sketch');
+  expect(api.install).toHaveBeenCalledWith('tornad:' + second.id);
+});
+
+test('a late source lookup cannot replace the next catalog', async () => {
+  let finish!: (value: SearchHit[]) => void;
+  const pending = new Promise<SearchHit[]>((resolve) => (finish = resolve));
+  vi.mocked(api.search).mockImplementation(async (_q, source) =>
+    source === 'second' ? pending : [first],
+  );
+  render(App);
+  await click('second');
+  await click('first');
+  expect(await button('Open team/Sketch')).toBeTruthy();
+  finish([hit('second', second.id, 'team/Stale')]);
+  await pending;
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'first' })).toBeTruthy(),
+  );
+  expect(screen.queryByRole('button', { name: 'Open team/Stale' })).toBeNull();
+});
+
+test('a filter miss is distinct from an empty source and can be cleared', async () => {
+  render(App);
+  await button('Get team/Sketch');
+  await fireEvent.input(
+    screen.getByRole('textbox', { name: 'Search models' }),
+    { target: { value: 'no match' } },
+  );
+  expect(await screen.findByText('No matching models')).toBeTruthy();
+  await click('Clear filters');
+  await click('Open team/Sketch');
+  await click('Back to Discover');
+  expect(await button('Get team/Sketch')).toBeTruthy();
+});
+
+test('failed transfers are resumable across navigation without starting twice', async () => {
+  vi.mocked(api.install)
+    .mockRejectedValueOnce('Publisher offline')
+    .mockResolvedValueOnce(installation);
+  render(App);
+  await click('Get team/Sketch');
+  await click(/^Transfers/);
+  await click('Resume team/Sketch');
+  expect(api.install).toHaveBeenCalledTimes(2);
+  expect(await screen.findByText('No pending transfers')).toBeTruthy();
+});
+
+test('an installed model outside the catalog opens by ID and removal needs confirmation', async () => {
+  vi.mocked(api.installed).mockResolvedValue([installation]);
+  vi.mocked(api.info).mockResolvedValue(second);
+  vi.mocked(api.openFolder).mockResolvedValue();
+  render(App);
+  await click('Library 1');
+  await click('Open folder');
+  expect(api.openFolder).toHaveBeenCalledWith(second.id);
+  await click('Remove team/Sketch');
+  await click('Cancel');
+  expect(api.remove).not.toHaveBeenCalled();
+  await click(/^team\/Sketch/);
+  expect(api.info).toHaveBeenCalledWith('tornad:' + second.id);
+  expect(await screen.findByText('sample.json')).toBeTruthy();
+});
+
+test('density preference and local discovery mode are visible in settings', async () => {
+  render(App);
+  await click('Settings');
+  expect(await screen.findByText('Local only')).toBeTruthy();
+  await fireEvent.click(screen.getByRole('switch', { name: 'Compact rows' }));
+  expect(localStorage.getItem('tornad-density')).toBe('comfortable');
+});
+test('quick find can open settings from the keyboard', async () => {
+  render(App);
+  await button('Get team/Sketch');
+  await fireEvent.keyDown(window, { ctrlKey: true, key: 'k' });
+  const field = await screen.findByRole('combobox');
+  await fireEvent.input(field, { target: { value: 'settings' } });
+  await fireEvent.keyDown(field, { key: 'Enter' });
+  expect(await screen.findByRole('heading', { name: 'Settings' })).toBeTruthy();
+  expect(screen.queryByRole('combobox')).toBeNull();
+});
+test('a pasted immutable ID finds the exact release and publishing is reachable from sources', async () => {
+  render(App);
+  await button('Get team/Sketch');
+  await fireEvent.input(
+    screen.getByRole('textbox', { name: 'Search models' }),
+    { target: { value: 'tornad:' + first.id } },
+  );
+  expect(await button('Get team/Sketch')).toBeTruthy();
+  await click('Sources');
+  await click('Publish a source');
+  expect(await screen.findByPlaceholderText('From each README')).toBeTruthy();
+});
+
+test('downloads stay visible in the sidebar while browsing another page', async () => {
+  let complete!: (result: Installed) => void;
+  vi.mocked(api.install).mockReturnValue(
+    new Promise((resolve) => (complete = resolve)),
+  );
+  render(App);
+  await click('Get team/Sketch');
+  await click('Settings');
+  expect(
+    screen.getByRole('progressbar', { name: 'Downloading team/Sketch' }),
+  ).toBeTruthy();
+  await click('View active download');
+  expect(await button('Stop team/Sketch')).toBeTruthy();
+  complete(installation);
+  await waitFor(() => expect(screen.queryByRole('progressbar')).toBeNull());
+});
+
+test('legacy downloads stay off until the exact version is selected for sharing', async () => {
+  vi.mocked(api.installed).mockResolvedValue([installation]);
+  vi.mocked(api.setModelSharing).mockImplementation(async () => {
+    vi.mocked(api.installed).mockResolvedValue([
+      { ...installation, shared: true },
+    ]);
+  });
+  render(App);
+  await click('Library 1');
+  const control = await screen.findByRole('switch', {
+    name: 'Share team/Sketch',
+  });
+  expect(control.getAttribute('aria-checked')).toBe('false');
+  await fireEvent.click(control);
+  expect(api.setModelSharing).toHaveBeenCalledWith(second.id, true);
+  await waitFor(() =>
+    expect(control.getAttribute('aria-checked')).toBe('true'),
+  );
+});
