@@ -114,7 +114,11 @@ pub(crate) enum Command {
     },
     /// Sign in from the browser so push can publish under your namespace.
     Login {
-        #[arg(long, default_value = "https://tornad.ai", help = "Site to publish to")]
+        #[arg(
+            long,
+            default_value = "https://beta.tornad.ai",
+            help = "Site to publish to"
+        )]
         site: String,
         #[arg(
             long,
@@ -242,4 +246,24 @@ pub(crate) enum SourceCommand {
         name: String,
         value: u32,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_defaults_to_the_beta_catalog_and_accepts_independent_sites() {
+        for (args, expected) in [
+            (vec!["tornad", "login"], "https://beta.tornad.ai"),
+            (
+                vec!["tornad", "login", "--site", "https://catalog.example"],
+                "https://catalog.example",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(matches!(cli.command, Command::Login { site, .. } if site == expected));
+        }
+        assert!(Cli::try_parse_from(["tornad", "login", "--site"]).is_err());
+    }
 }
