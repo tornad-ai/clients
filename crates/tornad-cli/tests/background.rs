@@ -42,6 +42,7 @@ impl Home {
         result["data"].clone()
     }
 
+    #[track_caller]
     fn ready(&self) -> Value {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -216,4 +217,12 @@ fn captured_output_closes_while_the_seeder_keeps_running() {
     assert!(output.status.success());
     let start: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(home.ready()["pid"], start["data"]["pid"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn repeated_windows_handoffs() {
+    for _ in 0..15 {
+        two_downloads_are_reseeded_after_the_original_peer_stops();
+    }
 }

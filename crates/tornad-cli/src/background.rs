@@ -148,6 +148,42 @@ impl Worker {
     }
 }
 
+// Windows can briefly deny MoveFileEx while a reader is closing the old
+// snapshot. Reuse the completed temporary file so readers always see complete
+// JSON. Even a permanent access denial costs at most 155 ms of backoff.
+fn status_retry_delay(windows: bool, code: Option<i32>, attempt: usize) -> Option<Duration> {
+    if !windows || !matches!(code, Some(5 | 32 | 33)) {
+        return None;
+    }
+    [5, 10, 20, 40, 80]
+        .get(attempt)
+        .copied()
+        .map(Duration::from_millis)
+}
+
+fn replace_status(
+    mut pending: tempfile::TempPath,
+    destination: &std::path::Path,
+    mut wait: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match pending.persist(destination) {
+            Ok(()) => return Ok(()),
+            Err(failure) => {
+                let Some(delay) =
+                    status_retry_delay(cfg!(windows), failure.error.raw_os_error(), attempt)
+                else {
+                    return Err(failure.error);
+                };
+                pending = failure.path;
+                wait(delay);
+                attempt += 1;
+            }
+        }
+    }
+}
+
 pub(crate) struct Service(PathBuf);
 
 // Keep the request visible until the foreground client and its store have dropped.
@@ -213,9 +249,9 @@ impl Service {
             return Ok(None);
         }
         let status =
-            File::open(self.0.join("status.json")).context("seeder is starting, retry shortly")?;
+            fs::read(self.0.join("status.json")).context("seeder is starting, retry shortly")?;
         Ok(Some(
-            serde_json::from_reader(status)
+            serde_json::from_slice(&status)
                 .context("could not read seeder status, retry shortly")?,
         ))
     }
@@ -223,7 +259,15 @@ impl Service {
     fn save(&self, status: &Status) -> Result<()> {
         let mut f = tempfile::NamedTempFile::new_in(&self.0)?;
         serde_json::to_writer(&mut f, status)?;
-        f.persist(self.0.join("status.json"))?;
+        self.commit_status(f)
+    }
+
+    fn commit_status(&self, file: tempfile::NamedTempFile) -> Result<()> {
+        replace_status(
+            file.into_temp_path(),
+            &self.0.join("status.json"),
+            std::thread::sleep,
+        )?;
         Ok(())
     }
 
@@ -299,7 +343,7 @@ impl Service {
         }
         // Invalidate a prior session before the new worker can take the liveness
         // lock. A reused PID must never acknowledge a stale status after a reboot.
-        tempfile::NamedTempFile::new_in(&self.0)?.persist(self.0.join("status.json"))?;
+        self.commit_status(tempfile::NamedTempFile::new_in(&self.0)?)?;
         let mut cmd = process::Command::new(std::env::current_exe()?);
         if let Some(home) = &cli.home {
             cmd.arg("--home").arg(home);
@@ -502,6 +546,44 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_transient_windows_status_conflicts_have_a_bounded_retry() {
+        for code in [5, 32, 33] {
+            assert_eq!(
+                status_retry_delay(true, Some(code), 0),
+                Some(Duration::from_millis(5))
+            );
+            assert_eq!(
+                status_retry_delay(true, Some(code), 4),
+                Some(Duration::from_millis(80))
+            );
+            assert_eq!(status_retry_delay(true, Some(code), 5), None);
+        }
+        assert_eq!(status_retry_delay(false, Some(5), 0), None);
+        assert_eq!(status_retry_delay(true, Some(2), 0), None);
+        assert_eq!(status_retry_delay(true, None, 0), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reader_blocking_replacement_sees_the_old_snapshot_until_close() -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("status.json");
+        fs::write(&path, b"old")?;
+        // Simulate a scanner holding a reader without FILE_SHARE_DELETE.
+        let mut reader = Some(File::options().read(true).share_mode(1).open(&path)?);
+        let pending = tempfile::NamedTempFile::new_in(home.path())?.into_temp_path();
+        fs::write(&pending, b"new")?;
+        replace_status(pending, &path, |_| {
+            assert_eq!(fs::read(&path).ok().as_deref(), Some(b"old".as_slice()));
+            drop(reader.take());
+        })?;
+        assert!(reader.is_none());
+        assert_eq!(fs::read(path)?, b"new");
+        Ok(())
+    }
+
     #[test]
     fn reusing_a_worker_requires_the_same_network_and_public_listing_choice() {
         let local = Status {

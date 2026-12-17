@@ -8,7 +8,10 @@ fn version_and_json_results_work_without_a_network() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "tornad 0.1.0\n");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        concat!("tornad ", env!("CARGO_PKG_VERSION"), "\n")
+    );
     let home = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_tornad"))
         .args(["--home", home.path().to_str().unwrap(), "--json", "list"])
