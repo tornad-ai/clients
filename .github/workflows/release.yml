@@ -17,6 +17,7 @@ defaults:
     shell: bash
 jobs:
   checks:
+    if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
   version:
     runs-on: ubuntu-24.04
@@ -81,7 +82,12 @@ jobs:
           files=(target/release/bundle/"$APP_BUNDLE"/*."${APP_FILE##*.}")
           [[ ${#files[@]} == 1 && -s "${files[0]}" ]]
           case "$APP_BUNDLE" in
-            deb) dpkg-deb --info "${files[0]}"; dpkg-deb -c "${files[0]}" | grep '/usr/bin/tornad-studio$' ;;
+            deb)
+              dpkg-deb --info "${files[0]}"
+              dpkg-deb --extract "${files[0]}" "$RUNNER_TEMP/installed"
+              test -x "$RUNNER_TEMP/installed/usr/bin/tornad-studio"
+              test "$(dpkg-deb --field "${files[0]}" Architecture)" = "$(dpkg --print-architecture)"
+              ;;
             dmg) hdiutil verify "${files[0]}" ;;
             nsis) 7z t "${files[0]}" ;;
           esac
@@ -201,6 +207,10 @@ jobs:
           merge-multiple: true
       - name: Verify the full release and generate checksums
         run: |
+          # cargo-dist emits an extra blank line. Keep each sidecar usable
+          # with strict checksum readers and avoid changing the archive bytes.
+          sed -i '/^[[:space:]]*$/d' release/*.sha256
+          (cd release && sha256sum --strict --check ./*.sha256)
           python3 scripts/release.py release
           cd release && sha256sum --check SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
