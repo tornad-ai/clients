@@ -21,7 +21,7 @@ else
   printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
 fi
 if [[ "$RUNNER_OS" == Windows ]]; then
-  unzip -q "$archive" dist.exe
+  7z x -y "$archive" dist.exe
   cygpath -w "$PWD" >> "$GITHUB_PATH"
 else
   tar -xJf "$archive" --strip-components=1 "cargo-dist-$target/dist"

@@ -140,7 +140,7 @@ jobs:
         run: |
           mkdir cli
           if [[ "$RUNNER_OS" == Windows ]]; then
-            unzip -q "target/distrib/tornad-cli-$DIST_TARGET.zip" -d cli
+            7z x -y "target/distrib/tornad-cli-$DIST_TARGET.zip" -ocli
             bin=$(find cli -name tornad.exe -type f)
           else
             tar -xJf "target/distrib/tornad-cli-$DIST_TARGET.tar.xz" -C cli
@@ -154,7 +154,7 @@ jobs:
           path: |
             target/distrib/*.tar.xz
             target/distrib/*.zip
-            target/distrib/*.sha256
+            target/distrib/tornad-cli-*.sha256
             target/distrib/*-dist-manifest.json
           if-no-files-found: error
   installers:
@@ -183,7 +183,7 @@ jobs:
           path: |
             target/distrib/*.tar.xz
             target/distrib/*.zip
-            target/distrib/*.sha256
+            target/distrib/tornad-cli-*.sha256
             target/distrib/*.sh
             target/distrib/*.ps1
           if-no-files-found: error
