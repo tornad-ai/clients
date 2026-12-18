@@ -52,8 +52,7 @@ For a browser negotiation the seeder uses `stun:stun.cloudflare.com:3478` to
 discover its public address. This exposes the UDP source address to the STUN
 service. Model data travels over the authenticated peer connection. Override
 `TORNAD_STUN_URL` to use your own STUN service or set it to an empty string
-to disable STUN. Routers without NAT loopback may require TURN for two peers
-on the same network.
+to disable STUN.
 
 Restart the running seeder after an upgrade. For a service, restart it with
 its existing home, flags and mirror report. For a detached CLI worker, run
@@ -62,9 +61,17 @@ from the same home. Preserve `--discoverable` if you previously enabled it.
 
 A browser can negotiate one unordered data channel via an authenticated
 `/tornad/rtc/1` bidirectional stream. The offer and answer are each capped
-at 16 KiB. Only public IPv4 UDP ICE candidates on ports 1024 and above are
-exchanged. STUN is needed behind NAT. Peers can learn each other's public
-addresses. The seeder permits eight browser sessions at once.
+at 16 KiB. Both sides filter out private addresses and restrict ICE to UDP
+ports 1024 and above. Public IPv4 candidates use STUN behind NAT. Peers can
+learn each other's public addresses. The seeder permits eight browser sessions
+at once.
+
+On a private IPv4 interface the seeder can also answer with one temporary
+mDNS name. This allows peers on the same LAN to connect even when their router
+does not support NAT loopback. The browser checks that name against its own
+ephemeral identity before resolving it locally. The seeder never resolves names
+from incoming offers. Networks that block multicast may still require TURN.
+Test with a browser on the same LAN and repeat from another network.
 
 The browser and seeder reuse their respective signaling identities on a
 separate iroh endpoint bound only to the channel. The regular blob handler

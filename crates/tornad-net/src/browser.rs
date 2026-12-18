@@ -7,6 +7,7 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler},
 };
 use iroh_blobs::BlobsProtocol;
+use rtc_ice::mdns::MulticastDnsMode;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, Semaphore, mpsc},
@@ -17,7 +18,7 @@ use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
     peer_connection::{
         PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-        RTCIceGatheringState, RTCIceServer, RTCSessionDescription,
+        RTCIceGatheringState, RTCIceServer, RTCSessionDescription, SettingEngineBuilder,
     },
 };
 
@@ -45,6 +46,15 @@ impl Browser {
             slots: Semaphore::new(8),
         }
     }
+}
+
+// UDP connect selects the multicast interface without sending a packet.
+// A missing route must not disable connections over public ICE candidates.
+fn multicast_interface() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("224.0.0.251:5353").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    matches!(ip, std::net::IpAddr::V4(v) if v.is_private()).then_some(ip)
 }
 
 struct Events {
@@ -100,7 +110,15 @@ impl ProtocolHandler for Browser {
                 ..Default::default()
             })
             .collect();
+        let mut settings = SettingEngineBuilder::new();
+        if let Some(ip) = multicast_interface() {
+            settings = settings
+                .with_multicast_dns_mode(MulticastDnsMode::QueryAndGather)
+                .with_multicast_dns_local_ip(Some(ip))
+                .with_multicast_dns_local_name(tornad_rtc::local_name(remote));
+        }
         let pc = PeerConnectionBuilder::new()
+            .with_setting_engine(settings.build())
             .with_configuration(
                 RTCConfigurationBuilder::new()
                     .with_ice_servers(servers)
@@ -119,7 +137,7 @@ impl ProtocolHandler for Browser {
             pc.set_local_description(answer).await.map_err(invalid)?;
             let _ = timeout(Duration::from_secs(3), events.gathered.notified()).await;
             let answer = pc.local_description().await.ok_or_else(|| invalid(()))?;
-            let text = description(&answer.sdp).ok_or_else(|| invalid(()))?;
+            let text = tornad_rtc::answer(&answer.sdp, remote).ok_or_else(|| invalid(()))?;
             send.write_all(text.as_bytes()).await.map_err(invalid)?;
             send.finish().map_err(invalid)?;
             let dc = incoming.recv().await.ok_or_else(|| invalid(()))?;

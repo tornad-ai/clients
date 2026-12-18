@@ -7519,6 +7519,7 @@ dependencies = [
  "iroh-mainline-address-lookup",
  "pkarr",
  "rand 0.9.5",
+ "rtc-ice",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -7533,11 +7534,13 @@ dependencies = [
 name = "tornad-rtc"
 version = "0.1.2"
 dependencies = [
+ "blake3",
  "iroh",
  "iroh-base",
  "n0-watcher",
  "noq-udp",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
