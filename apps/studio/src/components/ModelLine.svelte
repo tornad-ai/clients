@@ -38,9 +38,17 @@
   const meta = $derived(model.entry.metadata);
   const task = $derived(taskOf(model));
   const format = $derived(meta?.formats.join(', ') || '—');
+
+  // Route clicks on the actual cells. A stretched button can cover the
+  // entire WebView when WebKit ignores a positioned table row.
+  function openRow(event: MouseEvent) {
+    if (!(event.target instanceof Element)) return;
+    if (event.target.closest('button, .actions, .progress')) return;
+    onopen(model);
+  }
 </script>
 
-<tr>
+<tr onclick={openRow}>
   <td>
     <button
       class="identity"
@@ -93,8 +101,8 @@
 </tr>
 
 <style>
-  tr {
-    position: relative;
+  td:not(.actions, .progress) {
+    cursor: pointer;
   }
   tr:nth-child(even) {
     background: var(--stripe);
@@ -131,16 +139,8 @@
     font-weight: 600;
     letter-spacing: -0.012em;
   }
-  .identity::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-  }
   .identity:focus-visible {
-    outline: none;
-  }
-  .identity:focus-visible::after {
-    box-shadow: inset 0 0 0 2px var(--accent);
+    outline-offset: -2px;
   }
   .full {
     overflow: hidden;
@@ -174,12 +174,6 @@
   .actions {
     text-align: right;
     padding-right: 13px;
-  }
-  .get,
-  .done,
-  .progress {
-    position: relative;
-    z-index: 1;
   }
   .progress {
     padding: 6px 12px;
