@@ -3,17 +3,17 @@ members = ["crates/*", "xtask", "apps/studio/src-tauri"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tornad-ai/clients"
 
 [workspace.dependencies]
-tornad-core = { path = "crates/tornad-core", version = "0.1.1" }
-tornad-catalog = { path = "crates/tornad-catalog", version = "0.1.1" }
-tornad-net = { path = "crates/tornad-net", version = "0.1.1" }
-tornad-client = { path = "crates/tornad-client", version = "0.1.1" }
+tornad-core = { path = "crates/tornad-core", version = "0.1.2" }
+tornad-catalog = { path = "crates/tornad-catalog", version = "0.1.2" }
+tornad-net = { path = "crates/tornad-net", version = "0.1.2" }
+tornad-client = { path = "crates/tornad-client", version = "0.1.2" }
 anyhow = "1"
 # Same version iroh-blobs uses; seeders prove possession with its encoding.
 bao-tree = "0.16"

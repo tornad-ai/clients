@@ -44,10 +44,21 @@ material and must never be used as a production publisher identity.
 
 ## Browser downloads (experimental)
 
-Start the restricted seeding worker with `TORNAD_WEBRTC=1` and
-`TORNAD_STUN_URL=stun:relay.example:3478` using your own STUN service.
-Restart an existing worker to pick up the environment. The feature is off
-by default. Local-only nodes and unrestricted stores never expose this protocol.
+Since 0.1.2, public CLI and Studio seeders accept browser requests by default.
+Set `TORNAD_WEBRTC=0` for native sharing only. Local-only nodes and unrestricted
+stores never expose this protocol. The same file permissions apply to both transports.
+
+For a browser negotiation the seeder uses `stun:stun.cloudflare.com:3478` to
+discover its public address. This exposes the UDP source address to the STUN
+service. Model data travels over the authenticated peer connection. Override
+`TORNAD_STUN_URL` to use your own STUN service or set it to an empty string
+to disable STUN. Routers without NAT loopback may require TURN for two peers
+on the same network.
+
+Restart the running seeder after an upgrade. For a service, restart it with
+its existing home, flags and mirror report. For a detached CLI worker, run
+`tornad seed --stop`, replace the binary, then run `tornad seed --background`
+from the same home. Preserve `--discoverable` if you previously enabled it.
 
 A browser can negotiate one unordered data channel via an authenticated
 `/tornad/rtc/1` bidirectional stream. The offer and answer are each capped
