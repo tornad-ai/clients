@@ -3,6 +3,15 @@ use std::net::Ipv4Addr;
 /// Keep a single data-channel description. Never resolve a peer-supplied host
 /// name or send ICE probes to local services. Drop related (often LAN) addresses.
 pub fn description(sdp: &str) -> Option<String> {
+    filter(sdp, None)
+}
+
+/// Sanitize the reply, allowing one mDNS host derived by the browser itself.
+pub fn answer(sdp: &str, client: iroh::EndpointId) -> Option<String> {
+    filter(sdp, Some(&local_name(client)))
+}
+
+fn filter(sdp: &str, mut alias: Option<&str>) -> Option<String> {
     if sdp.len() > super::MAX_SDP || !sdp.is_ascii() {
         return None;
     }
@@ -31,7 +40,7 @@ pub fn description(sdp: &str) -> Option<String> {
             if !media || candidates >= 8 {
                 continue;
             }
-            let Some(candidate) = public_candidate(line) else {
+            let Some(candidate) = candidate_line(line, &mut alias) else {
                 continue;
             };
             candidates += 1;
@@ -65,7 +74,18 @@ pub fn description(sdp: &str) -> Option<String> {
     (media && result.len() <= super::MAX_SDP).then_some(result)
 }
 
-fn public_candidate(line: &str) -> Option<&str> {
+/// Derive a per-connection mDNS alias from the browser's ephemeral identity.
+pub fn local_name(client: iroh::EndpointId) -> String {
+    let mut bytes = [0; 16];
+    blake3::Hasher::new_derive_key("tornad rtc mdns v1")
+        .update(client.as_bytes())
+        .finalize_xof()
+        .fill(&mut bytes);
+    let id = uuid::Builder::from_random_bytes(bytes).into_uuid();
+    format!("{id}.local")
+}
+
+fn candidate_line<'a>(line: &'a str, alias: &mut Option<&str>) -> Option<&'a str> {
     let mut fields = line.split(' ');
     let foundation = fields.next()?.strip_prefix("a=candidate:")?;
     if foundation.is_empty() || fields.next()? != "1" || !fields.next()?.eq_ignore_ascii_case("udp")
@@ -73,11 +93,28 @@ fn public_candidate(line: &str) -> Option<&str> {
         return None;
     }
     fields.next()?.parse::<u32>().ok()?;
-    let ip: Ipv4Addr = fields.next()?.parse().ok()?;
+    let host = fields.next()?;
     let port: u16 = fields.next()?.parse().ok()?;
+    if port < 1024 || fields.next()? != "typ" {
+        return None;
+    }
+    let kind = fields.next()?;
+    if *alias == Some(host) && kind == "host" {
+        *alias = None;
+    } else if !matches!(kind, "host" | "srflx" | "relay") || !public_ipv4(host.parse().ok()?) {
+        return None;
+    }
+    // Discard related addresses and any other untrusted candidate extensions.
+    Some(
+        line.splitn(9, ' ')
+            .nth(8)
+            .map_or(line, |rest| &line[..line.len() - rest.len() - 1]),
+    )
+}
+
+fn public_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
-    if port < 1024
-        || ip.is_private()
+    !(ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_documentation()
@@ -86,23 +123,37 @@ fn public_candidate(line: &str) -> Option<&str> {
         || matches!(
             (a, b, c),
             (100, 64..=127, _) | (192, 0, 0) | (192, 88, 99) | (198, 18..=19, _)
-        )
-        || fields.next()? != "typ"
-        || !matches!(fields.next()?, "host" | "srflx" | "relay")
-    {
-        return None;
-    }
-    Some(
-        line.splitn(9, ' ')
-            .nth(8)
-            .map_or(line, |rest| &line[..line.len() - rest.len() - 1]),
-    )
+        ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     const DATA: &str = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+
+    #[test]
+    fn only_a_session_bound_host_can_pass_in_the_answer() {
+        let client = iroh::SecretKey::generate().public();
+        let other = iroh::SecretKey::generate().public();
+        let name = local_name(client);
+        let candidate = format!("a=candidate:1 1 UDP 42 {name} 13000 typ host");
+        let sdp = format!("{DATA}{candidate}\r\n");
+        assert_eq!(answer(&sdp, client).as_deref(), Some(sdp.as_str()));
+        let duplicate = format!("{sdp}{candidate} raddr hidden.local rport 50000\r\n");
+        assert_eq!(answer(&duplicate, client).as_deref(), Some(sdp.as_str()));
+        assert_eq!(description(&sdp).as_deref(), Some(DATA));
+        assert_eq!(answer(&sdp, other).as_deref(), Some(DATA));
+        for invalid in [
+            sdp.replace(&name, "printer.local"),
+            sdp.replace(&name, &format!("{name}.example.org")),
+            sdp.replace(&name, "192.168.1.1"),
+            sdp.replace("UDP 42", "TCP 42"),
+            sdp.replace("13000", "443"),
+            sdp.replace("typ host", "typ srflx"),
+        ] {
+            assert_eq!(answer(&invalid, client).as_deref(), Some(DATA));
+        }
+    }
 
     #[test]
     fn only_public_udp_candidates_without_related_addresses() {

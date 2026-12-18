@@ -37,7 +37,10 @@ pause across restarts. Start at login is optional in the packaged app.
 from interactive search. The worker runs in the background. Sharing uses upload
 bandwidth and direct peers may see your network address.
 [Browser seeding over WebRTC](docs/network-testing.md#browser-downloads-experimental)
-is available as an opt-in experiment.
+is enabled by default for public CLI and Studio seeders. It uses Cloudflare STUN
+for address discovery and a temporary mDNS name on private IPv4 networks.
+Set `TORNAD_WEBRTC=0` before
+starting the seeder to keep native sharing only. Local-only mode never uses STUN.
 
 | What you want | Command |
 | --- | --- |

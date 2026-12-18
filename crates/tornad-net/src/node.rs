@@ -30,6 +30,18 @@ const PATIENCE: Duration = Duration::from_secs(120);
 /// Silence that abandons one attempt; QUIC itself timed out a dead peer after 30 s.
 const STALL: Duration = Duration::from_secs(30);
 
+fn browser_enabled(local_only: bool, setting: Option<&std::ffi::OsStr>) -> bool {
+    !local_only && setting.is_none_or(|value| value == "1")
+}
+
+fn stun_url(setting: Option<String>) -> Option<String> {
+    match setting {
+        None => Some("stun:stun.cloudflare.com:3478".into()),
+        Some(url) if url.starts_with("stun:") => Some(url),
+        _ => None,
+    }
+}
+
 /// Highest verified byte count of a fetch, and when it last grew.
 struct Seen {
     bytes: u64,
@@ -63,9 +75,9 @@ impl Node {
         Self::open_with_policy(root, local_only, Some(Default::default()), false).await
     }
 
-    /// Open a restricted background seeder with optional browser negotiation.
+    /// Open a restricted seeder. Public seeders accept browsers unless explicitly disabled.
     pub async fn seeder(root: &Path, local_only: bool) -> Result<Self, Error> {
-        let browser = !local_only && std::env::var("TORNAD_WEBRTC").as_deref() == Ok("1");
+        let browser = browser_enabled(local_only, std::env::var_os("TORNAD_WEBRTC").as_deref());
         Self::open_with_policy(root, local_only, Some(Default::default()), browser).await
     }
 
@@ -111,9 +123,7 @@ impl Node {
         let protocol = BlobsProtocol::new(&store, sharing.as_ref().map(|s| s.intercept()));
         let mut router = Router::builder(endpoint.clone());
         if browser && sharing.is_some() {
-            let stun = std::env::var("TORNAD_STUN_URL")
-                .ok()
-                .filter(|url| url.starts_with("stun:"));
+            let stun = stun_url(std::env::var("TORNAD_STUN_URL").ok());
             let browser =
                 crate::browser::Browser::new(endpoint.secret_key().clone(), protocol.clone(), stun);
             router = router.accept(tornad_rtc::SIGNAL_ALPN, browser);
@@ -532,6 +542,29 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn browser_seeding_defaults_to_public_seeders_only() {
+        assert!(browser_enabled(false, None));
+        assert!(browser_enabled(false, Some("1".as_ref())));
+        for value in ["0", "", "invalid"] {
+            assert!(!browser_enabled(false, Some(value.as_ref())));
+        }
+        assert!(!browser_enabled(true, None));
+        assert!(!browser_enabled(true, Some("1".as_ref())));
+    }
+
+    #[test]
+    fn browser_stun_respects_explicit_configuration() {
+        assert_eq!(
+            stun_url(None).as_deref(),
+            Some("stun:stun.cloudflare.com:3478")
+        );
+        let custom = "stun:relay.example:3478".to_string();
+        assert_eq!(stun_url(Some(custom.clone())), Some(custom));
+        assert_eq!(stun_url(Some(String::new())), None);
+        assert_eq!(stun_url(Some("turn:relay.example".into())), None);
+    }
+
     #[tokio::test]
     async fn referenced_export_survives_rename_restart_and_removal_without_payload_copy() {
         let home = tempfile::tempdir().unwrap();

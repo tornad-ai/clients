@@ -11,7 +11,7 @@ use iroh::{
     },
 };
 use iroh_base::CustomAddr;
-pub use sdp::description;
+pub use sdp::{answer, description, local_name};
 use std::{
     io,
     sync::{Arc, Mutex},
