@@ -41,3 +41,27 @@ fixture workflow in README can validate setup on two machines with a tiny blob
 before transferring large weights. `xtask serve DIRECTORY --public` enables normal
 endpoint discovery for that fixture. The deterministic fixture key is public test
 material and must never be used as a production publisher identity.
+
+## Browser downloads (experimental)
+
+Start the restricted seeding worker with `TORNAD_WEBRTC=1` and
+`TORNAD_STUN_URL=stun:relay.example:3478` using your own STUN service.
+Restart an existing worker to pick up the environment. The feature is off
+by default. Local-only nodes and unrestricted stores never expose this protocol.
+
+A browser can negotiate one unordered data channel via an authenticated
+`/tornad/rtc/1` bidirectional stream. The offer and answer are each capped
+at 16 KiB. Only public IPv4 UDP ICE candidates on ports 1024 and above are
+exchanged. STUN is needed behind NAT. Peers can learn each other's public
+addresses. The seeder permits eight browser sessions at once.
+
+The browser and seeder reuse their respective signaling identities on a
+separate iroh endpoint bound only to the channel. The regular blob handler
+checks each request against the active sharing set. Native downloads and
+source discovery remain independent of this protocol and of website accounts.
+
+Test from two networks with a compatible browser reader. Verify the same
+content hash, reject a second unshared blob, cancel a transfer and pause
+sharing. Repeat with the browser using a TURN allocation and with outbound
+UDP blocked on the seeder. Monitor model traffic separately from signaling.
+Never record SDP, site credentials or network addresses in test reports.
