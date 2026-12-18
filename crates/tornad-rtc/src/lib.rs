@@ -6,7 +6,7 @@ mod sdp;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
     endpoint::{
-        presets,
+        AckFrequencyConfig, presets,
         transports::{CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit},
     },
 };
@@ -84,10 +84,16 @@ async fn bind_channel(key: SecretKey, accept: Option<&[u8]>, probed: bool) -> io
     let ep = if probed {
         // The channel can deliver larger messages via fragmentation, so QUIC's
         // normal MTU discovery would immediately undo the alignment.
+        // Each QUIC ACK crosses the data channel in the reverse direction.
+        // Ask for one per eight packets, with a short deadline for small replies.
+        let mut acks = AckFrequencyConfig::default();
+        acks.ack_eliciting_threshold(7u32.into())
+            .max_ack_delay(Some(std::time::Duration::from_millis(5)));
         ep.transport_config(
             iroh::endpoint::QuicTransportConfig::builder()
                 .initial_mtu(PROBE_SIZE)
                 .mtu_discovery_config(None)
+                .ack_frequency_config(Some(acks))
                 .build(),
         )
     } else {

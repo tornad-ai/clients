@@ -295,7 +295,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aligned_channel_bounds_datagrams_and_enforces_sharing() {
+    async fn aligned_channel_recovers_loss_with_fewer_acknowledgements() {
         check_channel(true).await;
     }
 
@@ -324,7 +324,9 @@ mod tests {
         let mut client = tornad_rtc::bind(SecretKey::generate(), None).await.unwrap();
         let addr = tornad_rtc::provider(provider.endpoint.id());
         let client_id = client.endpoint.id();
+        let dropped = std::cell::Cell::new(false);
         let forward = async {
+            let mut full_packets = 0;
             loop {
                 tokio::select! {
                     Some(packet) = provider.outbound.recv() => {
@@ -334,6 +336,14 @@ mod tests {
                                 "oversized datagram: {}",
                                 packet.len()
                             );
+                            // Drop full-sized datagrams during the transfer, after setup.
+                            if packet.len() == usize::from(PROBE_SIZE) {
+                                full_packets += 1;
+                                if full_packets % 331 == 0 {
+                                    dropped.set(true);
+                                    continue;
+                                }
+                            }
                         }
                         client.inbound.send(packet).await.unwrap();
                     },
@@ -356,6 +366,13 @@ mod tests {
                 get_blob(conn.clone(), public.hash).bytes().await.unwrap(),
                 data
             );
+            let stats = conn.stats();
+            assert_eq!(stats.frame_rx.ack_frequency > 0, probed);
+            if probed {
+                assert!(dropped.get());
+                // Check the actual return traffic, including recovery packets.
+                assert!(stats.udp_tx.datagrams * 3 < stats.udp_rx.datagrams);
+            }
             assert!(get_blob(conn, private.hash).bytes().await.is_err());
         };
         tokio::select! {

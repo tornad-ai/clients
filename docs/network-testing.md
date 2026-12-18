@@ -94,6 +94,11 @@ with 1,200 zero bytes. This tests the download direction on the selected path.
 Only then does the browser open the authenticated iroh connection. The seeder
 limits QUIC datagrams to 1,200 bytes so each fits in one SCTP DATA chunk.
 
+On this path the seeder asks QUIC to acknowledge every eight packets or
+after 5 ms, whichever comes first. Loss and reordering can trigger earlier
+acknowledgements. Compare return datagrams and verified throughput with
+and without controlled loss. Keep the same payload and route across trials.
+
 Test an older browser and an older seeder separately. Both should transfer using
 the default packet sizes. For a failed probe, drop the reply in a test worker
 and verify one new direct negotiation without the attribute before any TURN
