@@ -79,6 +79,8 @@ async fn bind_channel(key: SecretKey, accept: Option<&[u8]>, probed: bool) -> io
         inbound: Arc::new(Mutex::new(rx)),
     };
     let ep = Endpoint::builder(presets::Minimal).clear_relay_transports();
+    #[cfg(target_arch = "wasm32")]
+    let ep = ep.crypto_provider(Arc::new(browser::crypto()));
     #[cfg(not(target_arch = "wasm32"))]
     let ep = ep.clear_ip_transports();
     let ep = if probed {
@@ -182,5 +184,38 @@ impl CustomSender for Pipe {
             }
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser {
+    use rustls::{CipherSuite, crypto::CryptoProvider};
+
+    #[allow(
+        deprecated,
+        reason = "Use the same ring provider as iroh 1.4's Minimal preset"
+    )]
+    pub(super) fn crypto() -> CryptoProvider {
+        // Wasm lacks native AES instructions. Keep every fallback, including
+        // AES-128-GCM for QUIC Initial packets, in its original relative order.
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider
+            .cipher_suites
+            .sort_by_key(|suite| suite.suite() != CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+        provider
+    }
+
+    #[test]
+    fn prefer_chacha_without_changing_the_other_suites() {
+        let suites: Vec<_> = crypto().cipher_suites.iter().map(|s| s.suite()).collect();
+        let chacha = CipherSuite::TLS13_CHACHA20_POLY1305_SHA256;
+        assert_eq!(suites.first(), Some(&chacha));
+        let fallback: Vec<_> = rustls::crypto::ring::DEFAULT_CIPHER_SUITES
+            .iter()
+            .map(|s| s.suite())
+            .filter(|&s| s != chacha)
+            .collect();
+        assert_eq!(suites[1..], fallback);
+        assert!(fallback.contains(&CipherSuite::TLS13_AES_128_GCM_SHA256));
     }
 }

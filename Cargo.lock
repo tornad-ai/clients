@@ -7539,6 +7539,7 @@ dependencies = [
  "iroh-base",
  "n0-watcher",
  "noq-udp",
+ "rustls",
  "tokio",
  "uuid",
 ]

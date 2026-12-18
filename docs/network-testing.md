@@ -105,3 +105,11 @@ and verify one new direct negotiation without the attribute before any TURN
 request or file write. A cancelled download must not reconnect. TURN uses the
 original settings. Test tunnel paths separately and record the result if the
 path changes after the probe.
+
+### Browser QUIC cipher preference
+
+The Wasm content endpoint offers TLS 1.3 ChaCha20-Poly1305 first. All other
+suites keep their relative order. Signaling and native endpoints keep the
+iroh defaults. Test with both a default seeder and an AES-only test peer.
+Compare verified bytes and elapsed time after setup on the same path,
+alternating builds. Check disk writes separately from an in-memory sink.
