@@ -55,9 +55,23 @@ struct Pipe {
 /// Bind with the same identity used to authenticate signaling. Only the
 /// seeder accepts incoming connections.
 pub async fn bind(key: SecretKey, accept: Option<&[u8]>) -> io::Result<Link> {
+    bind_channel(key, accept, false).await
+}
+
+/// Largest QUIC datagram carried by a single DATA chunk on a probed path.
+pub const PROBE_SIZE: u16 = 1200;
+
+/// Bind a seeder for a peer that negotiated the full-size channel probe.
+pub async fn bind_probed(key: SecretKey, alpn: &[u8]) -> io::Result<Link> {
+    bind_channel(key, Some(alpn), true).await
+}
+
+async fn bind_channel(key: SecretKey, accept: Option<&[u8]>, probed: bool) -> io::Result<Link> {
     let side = u8::from(accept.is_some());
     let (tx, rx) = mpsc::channel(512);
-    let (out, wire) = mpsc::channel(512);
+    // Allow one additional WebRTC send buffer of bursts on the seeder.
+    // 1024 full packets cost at most 1.2 MiB per probed connection.
+    let (out, wire) = mpsc::channel(if probed { 1024 } else { 512 });
     let p = Pipe {
         side,
         local: n0_watcher::Watchable::new(vec![address(side)]),
@@ -67,6 +81,18 @@ pub async fn bind(key: SecretKey, accept: Option<&[u8]>) -> io::Result<Link> {
     let ep = Endpoint::builder(presets::Minimal).clear_relay_transports();
     #[cfg(not(target_arch = "wasm32"))]
     let ep = ep.clear_ip_transports();
+    let ep = if probed {
+        // The channel can deliver larger messages via fragmentation, so QUIC's
+        // normal MTU discovery would immediately undo the alignment.
+        ep.transport_config(
+            iroh::endpoint::QuicTransportConfig::builder()
+                .initial_mtu(PROBE_SIZE)
+                .mtu_discovery_config(None)
+                .build(),
+        )
+    } else {
+        ep
+    };
     let endpoint = ep
         .secret_key(key)
         .alpns(accept.into_iter().map(<[u8]>::to_vec).collect())
@@ -139,10 +165,14 @@ impl CustomSender for Pipe {
             .contents
             .chunks(tx.segment_size.unwrap_or(tx.contents.len()).max(1))
         {
-            // Full queues model packet loss. QUIC handles congestion and retries.
-            if let Err(mpsc::error::TrySendError::Closed(_)) = self.outbound.try_send(data.to_vec())
-            {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            // Reserve before allocating. A full bounded queue still models
+            // packet loss; iroh 1.4 does not retry pending custom sends.
+            match self.outbound.try_reserve() {
+                Ok(slot) => slot.send(data.to_vec()),
+                Err(mpsc::error::TrySendError::Full(_)) => continue,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
             }
         }
         Poll::Ready(Ok(()))

@@ -83,3 +83,20 @@ content hash, reject a second unshared blob, cancel a transfer and pause
 sharing. Repeat with the browser using a TURN allocation and with outbound
 UDP blocked on the seeder. Monitor model traffic separately from signaling.
 Never record SDP, site credentials or network addresses in test reports.
+
+### Direct channel packet size
+
+A direct offer can end with the signaling attribute `a=x-tornad-probe:1200`.
+Both peers strip this attribute before passing SDP to WebRTC. An upgraded
+seeder echoes the attribute and sets the SCTP packet budget to 1,228 bytes.
+Before QUIC starts, the browser sends one zero byte. The seeder replies once
+with 1,200 zero bytes. This tests the download direction on the selected path.
+Only then does the browser open the authenticated iroh connection. The seeder
+limits QUIC datagrams to 1,200 bytes so each fits in one SCTP DATA chunk.
+
+Test an older browser and an older seeder separately. Both should transfer using
+the default packet sizes. For a failed probe, drop the reply in a test worker
+and verify one new direct negotiation without the attribute before any TURN
+request or file write. A cancelled download must not reconnect. TURN uses the
+original settings. Test tunnel paths separately and record the result if the
+path changes after the probe.
