@@ -4,6 +4,13 @@ use std::{future::Future, path::Path, time::Duration};
 use tornad_net::{Node, SourceDiscovery};
 
 impl Client {
+    /// Observe subsequent browser uploads. Slow consumers may miss samples.
+    pub fn observe_browser(&mut self) -> tokio::sync::mpsc::Receiver<crate::BrowserStats> {
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        self.browser_stats = Some(tx);
+        rx
+    }
+
     /// Serve verified shared downloads and this home's publications until cancellation.
     /// Selectors can narrow installations. Explicitly excluded content IDs remain private.
     /// A `tornad mirror` report adds its manifests, so peers can resolve the mirrored ids.
@@ -66,7 +73,12 @@ impl Client {
                 selected.push(matches[0].clone());
             }
         }
-        let node = Node::seeder(&self.paths.node(), self.local_only).await?;
+        let node = Node::seeder_with_stats(
+            &self.paths.node(),
+            self.local_only,
+            self.browser_stats.clone(),
+        )
+        .await?;
         let service = async {
             let mut allowed = SharedSet::default();
             for entry in selected {

@@ -113,3 +113,39 @@ suites keep their relative order. Signaling and native endpoints keep the
 iroh defaults. Test with both a default seeder and an AES-only test peer.
 Compare verified bytes and elapsed time after setup on the same path,
 alternating builds. Check disk writes separately from an in-memory sink.
+
+### Browser upload statistics
+
+Use the same home, report and listing flags as the existing service. Add
+`--verbose` to the foreground seeder or to the command that starts the worker.
+A running worker needs a restart to enable recording. For a detached seeder
+already listed publicly, use the following sequence after updating the binary.
+
+```sh
+tornad seed --stop
+tornad seed --background --discoverable --verbose
+tornad seed --status --verbose
+```
+
+Omit `--discoverable` for an unlisted worker. Repeat the status command during
+the browser transfer. The worker keeps only the last sample for up to eight
+recent sessions in its local status file. A new worker starts empty. Status
+reads leave transfers running. In the foreground, `tornad seed --verbose` prints
+one line on authentication, every two seconds and on close. Samples are best
+effort. A slow reader can miss updates. Share only lines beginning with
+`WebRTC #`. Other output can contain peer addresses, especially with `-vv`.
+
+- `session` is local to this process. `probed` signals a successful direct
+  packet probe. Legacy settings also apply to TURN. `setup_ms` includes signaling
+  and authentication. `elapsed_ms` starts at authentication. A closed connection
+  does not prove a successful file download.
+- `quic_bytes` includes protocol traffic and retransmissions. The sampled
+  `bytes_per_second` uses the last interval, printed in decimal MB/s.
+  Compare with verified file bytes divided by browser transfer time.
+- `sent`, `lost` and `acks` count sent packets, packets QUIC declared lost
+  and received ACK frames since connection start. Loss can include reordering.
+  `tx_drops` and `rx_drops` count local datagrams discarded by full queues.
+- `rtt_us` is the smoothed QUIC round trip. `cwnd` and `mtu` are the congestion
+  window and QUIC datagram limit in bytes. `sctp_pending` samples outstanding
+  WebRTC bytes against a 524,288-byte send budget. Unavailable readings appear
+  as `-` or JSON null.

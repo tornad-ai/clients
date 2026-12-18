@@ -29,7 +29,8 @@ pub(crate) struct Cli {
         help = "Disable public endpoint discovery and relays (direct addresses only)"
     )]
     pub local_only: bool,
-    #[arg(short='v', action=clap::ArgAction::Count, global=true)]
+    /// Show browser upload statistics. Use -vv for full dependency logs.
+    #[arg(short='v', long, action=clap::ArgAction::Count, global=true)]
     pub verbose: u8,
     #[command(subcommand)]
     pub command: Command,

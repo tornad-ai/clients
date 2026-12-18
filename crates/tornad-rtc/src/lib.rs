@@ -14,7 +14,10 @@ use iroh_base::CustomAddr;
 pub use sdp::{answer, description, local_name};
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
 };
 use tokio::sync::mpsc;
@@ -34,6 +37,8 @@ pub struct Link {
     pub inbound: mpsc::Sender<Vec<u8>>,
     /// Outgoing messages for the data channel.
     pub outbound: mpsc::Receiver<Vec<u8>>,
+    /// Local datagrams discarded when the channel sender fell behind.
+    pub outbound_drops: Arc<AtomicUsize>,
 }
 
 /// Address the provider by its authenticated endpoint key on this channel.
@@ -50,6 +55,7 @@ struct Pipe {
     side: u8,
     local: n0_watcher::Watchable<Vec<CustomAddr>>,
     outbound: mpsc::Sender<Payload>,
+    outbound_drops: Arc<AtomicUsize>,
     inbound: Arc<Mutex<mpsc::Receiver<Payload>>>,
 }
 /// Bind with the same identity used to authenticate signaling. Only the
@@ -72,7 +78,9 @@ async fn bind_channel(key: SecretKey, accept: Option<&[u8]>, probed: bool) -> io
     // Allow one additional WebRTC send buffer of bursts on the seeder.
     // 1024 full packets cost at most 1.2 MiB per probed connection.
     let (out, wire) = mpsc::channel(if probed { 1024 } else { 512 });
+    let outbound_drops = Arc::default();
     let p = Pipe {
+        outbound_drops: Arc::clone(&outbound_drops),
         side,
         local: n0_watcher::Watchable::new(vec![address(side)]),
         outbound: out,
@@ -112,6 +120,7 @@ async fn bind_channel(key: SecretKey, accept: Option<&[u8]>, probed: bool) -> io
         endpoint,
         inbound: tx,
         outbound: wire,
+        outbound_drops,
     })
 }
 impl CustomTransport for Pipe {
@@ -175,16 +184,45 @@ impl CustomSender for Pipe {
         {
             // Reserve before allocating. A full bounded queue still models
             // packet loss; iroh 1.4 does not retry pending custom sends.
-            match self.outbound.try_reserve() {
-                Ok(slot) => slot.send(data.to_vec()),
-                Err(mpsc::error::TrySendError::Full(_)) => continue,
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-                }
-            }
+            self.enqueue(data)?;
         }
         Poll::Ready(Ok(()))
     }
+}
+impl Pipe {
+    fn enqueue(&self, data: &[u8]) -> io::Result<()> {
+        match self.outbound.try_reserve() {
+            Ok(slot) => slot.send(data.to_vec()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.outbound_drops.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn only_full_queues_count_as_local_packet_loss() {
+    let (outbound, mut rx) = mpsc::channel(1);
+    let pipe = Pipe {
+        side: 1,
+        local: n0_watcher::Watchable::new(vec![address(1)]),
+        outbound,
+        outbound_drops: Arc::default(),
+        inbound: Arc::new(Mutex::new(mpsc::channel(1).1)),
+    };
+    assert!(pipe.enqueue(&[1]).is_ok());
+    assert!(pipe.clone().enqueue(&[2]).is_ok());
+    assert_eq!(rx.try_recv().ok(), Some(vec![1]));
+    drop(rx);
+    assert_eq!(
+        pipe.enqueue(&[3]).err().map(|e| e.kind()),
+        Some(io::ErrorKind::BrokenPipe)
+    );
+    assert_eq!(pipe.outbound_drops.load(Ordering::Relaxed), 1);
 }
 
 #[cfg(any(target_arch = "wasm32", test))]

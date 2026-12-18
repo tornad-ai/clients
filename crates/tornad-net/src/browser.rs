@@ -1,5 +1,6 @@
 //! Browser negotiation uses one short iroh stream. The data endpoint has
 //! exactly one transport and shares the normal provider's authorization hook.
+mod stats;
 use bytes::{Bytes, BytesMut};
 use iroh::{
     SecretKey,
@@ -8,7 +9,15 @@ use iroh::{
 };
 use iroh_blobs::BlobsProtocol;
 use rtc_ice::mdns::MulticastDnsMode;
-use std::{io, sync::Arc, time::Duration};
+pub use stats::BrowserStats;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio::{
     sync::{Notify, Semaphore, mpsc},
     time::timeout,
@@ -68,6 +77,7 @@ pub(crate) struct Browser {
     blobs: BlobsProtocol,
     stun: Option<String>,
     slots: Semaphore,
+    stats: Option<mpsc::Sender<BrowserStats>>,
 }
 
 impl std::fmt::Debug for Browser {
@@ -77,12 +87,18 @@ impl std::fmt::Debug for Browser {
 }
 
 impl Browser {
-    pub(crate) fn new(key: SecretKey, blobs: BlobsProtocol, stun: Option<String>) -> Self {
+    pub(crate) fn new(
+        key: SecretKey,
+        blobs: BlobsProtocol,
+        stun: Option<String>,
+        stats: Option<mpsc::Sender<BrowserStats>>,
+    ) -> Self {
         Self {
             key,
             blobs,
             stun,
             slots: Semaphore::new(8),
+            stats,
         }
     }
 }
@@ -124,6 +140,7 @@ impl ProtocolHandler for Browser {
         let Ok(_slot) = self.slots.try_acquire() else {
             return Ok(());
         };
+        let started = Instant::now();
         let remote = control.remote_id();
         let (mut send, offer, probe) = timeout(SETUP, async {
             let (send, mut recv) = control.accept_bi().await.map_err(invalid)?;
@@ -198,7 +215,7 @@ impl ProtocolHandler for Browser {
         .await;
         drop(control);
         let result = match setup {
-            Ok(Ok((dc, link))) => self.serve(dc, link, remote).await,
+            Ok(Ok((dc, link))) => self.serve(dc, link, remote, probe, started).await,
             Ok(Err(err)) => Err(err.into()),
             Err(_) => Ok(()),
         };
@@ -213,19 +230,29 @@ impl Browser {
         dc: Arc<dyn DataChannel>,
         link: Link,
         remote: iroh::EndpointId,
+        probe: bool,
+        started: Instant,
     ) -> Result<(), AcceptError> {
         let Link {
             endpoint,
             inbound,
             mut outbound,
+            outbound_drops,
         } = link;
+        let inbound_drops = AtomicUsize::new(0);
         let receive = async {
             while let Some(event) = dc.poll().await {
                 match event {
                     DataChannelEvent::OnMessage(msg)
                         if !msg.data.is_empty() && msg.data.len() <= MAX_PACKET =>
                     {
-                        let _ = inbound.try_send(msg.data.to_vec());
+                        match inbound.try_reserve() {
+                            Ok(slot) => slot.send(msg.data.to_vec()),
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                inbound_drops.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
                     }
                     DataChannelEvent::OnOpen => {}
                     DataChannelEvent::OnClose
@@ -248,7 +275,23 @@ impl Browser {
                 .ok()
                 .flatten();
             match connection {
-                Some(conn) if conn.remote_id() == remote => self.blobs.accept(conn).await,
+                Some(conn) if conn.remote_id() == remote => {
+                    let Some(tx) = self.stats.as_ref().filter(|tx| !tx.is_closed()) else {
+                        return self.blobs.accept(conn).await;
+                    };
+                    let monitor = stats::Monitor::new(
+                        &conn,
+                        tx,
+                        probe,
+                        started.elapsed(),
+                        &outbound_drops,
+                        &inbound_drops,
+                    );
+                    tokio::select! {
+                        result = self.blobs.accept(conn.clone()) => result,
+                        never = monitor.watch(dc.as_ref()) => never,
+                    }
+                }
                 _ => Err(invalid(()).into()),
             }
         };
@@ -351,10 +394,20 @@ mod tests {
                 }
             }
         };
+        let (tx, mut rx) = mpsc::channel(2);
+        let inbound_drops = AtomicUsize::new(0);
         let serve = async {
             let conn = provider.endpoint.accept().await.unwrap().await.unwrap();
             assert_eq!(conn.remote_id(), client_id);
-            blobs.accept(conn).await.unwrap();
+            let _monitor = stats::Monitor::new(
+                &conn,
+                &tx,
+                probed,
+                Duration::from_millis(32),
+                &provider.outbound_drops,
+                &inbound_drops,
+            );
+            blobs.accept(conn.clone()).await.unwrap();
         };
         let fetch = async {
             let conn = client
@@ -379,6 +432,18 @@ mod tests {
             _ = forward => panic!("channel closed"),
             _ = serve => panic!("provider stopped"),
             result = timeout(SETUP,fetch) => result.unwrap(),
+        }
+        let start = rx.try_recv().unwrap();
+        assert_eq!(start.setup_ms, 32);
+        assert!(!start.closed);
+        let end = rx.try_recv().unwrap();
+        assert_eq!(end.probed, probed);
+        assert_eq!(end.session, start.session);
+        assert!(end.closed);
+        assert!(end.quic_bytes >= data.len() as u64);
+        assert!(end.sent > start.sent && end.acks > 0);
+        if probed {
+            assert!(end.lost > 0);
         }
     }
 }

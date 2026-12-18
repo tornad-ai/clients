@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
-use tornad_client::{Client, Event, Paths};
+use tornad_client::{BrowserStats, Client, Event, Paths};
 
 const POLL: Duration = Duration::from_millis(250);
 const WAIT: Duration = Duration::from_secs(15);
@@ -38,10 +38,25 @@ pub(crate) struct Status {
     // Direct loopback transfers need a port. Never persist public network addresses.
     #[serde(skip_serializing_if = "Option::is_none")]
     address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webrtc: Option<Vec<BrowserStats>>,
 }
 
 impl Status {
-    pub fn print(&self, json: bool) -> Result<()> {
+    pub fn print(mut self, json: bool, verbose: bool) -> Result<()> {
+        if !verbose {
+            self.webrtc = None;
+        } else if !json {
+            match &self.webrtc {
+                Some(samples) if samples.is_empty() => eprintln!("No browser uploads recorded."),
+                Some(samples) => {
+                    for sample in samples {
+                        output::browser(sample, false);
+                    }
+                }
+                None => eprintln!("To record browser uploads, restart the worker with --verbose."),
+            }
+        }
         let state = match self.state {
             Phase::Starting => "Preparing shared models",
             Phase::Sharing => "Sharing eligible models",
@@ -60,7 +75,7 @@ impl Status {
             .map(|id| format!("Endpoint: {id}\n"))
             .unwrap_or_default();
         output::result(
-            self,
+            &self,
             &format!("{state} ({mode}).\n{endpoint}Stop with tornad seed --stop.\n"),
             json,
         )
@@ -271,9 +286,9 @@ impl Service {
         Ok(())
     }
 
-    pub fn show(&self, json: bool) -> Result<()> {
+    pub fn show(&self, json: bool, verbose: bool) -> Result<()> {
         match self.status()? {
-            Some(status) => status.print(json),
+            Some(status) => status.print(json, verbose),
             None => stopped(json, self.paused()?),
         }
     }
@@ -339,6 +354,10 @@ impl Service {
     async fn launch(&self, cli: &Cli, discoverable: bool) -> Result<Status> {
         if let Some(status) = self.status()? {
             status.check(cli.local_only, discoverable)?;
+            ensure!(
+                cli.verbose == 0 || status.webrtc.is_some(),
+                "background diagnostics are off; run tornad seed --stop first"
+            );
             return Ok(status);
         }
         // Invalidate a prior session before the new worker can take the liveness
@@ -350,6 +369,9 @@ impl Service {
         }
         if cli.local_only {
             cmd.arg("--local-only");
+        }
+        if cli.verbose > 0 && matches!(cli.command, Command::Seed { .. }) {
+            cmd.arg("--verbose");
         }
         cmd.arg("seed-worker");
         if discoverable {
@@ -440,7 +462,13 @@ impl Service {
         Ok(true)
     }
 
-    pub async fn run(&self, paths: Paths, local_only: bool, discoverable: bool) -> Result<()> {
+    pub async fn run(
+        &self,
+        paths: Paths,
+        local_only: bool,
+        discoverable: bool,
+        verbose: bool,
+    ) -> Result<()> {
         #[cfg(unix)]
         rustix::process::setsid()?;
         let _worker = acquire(self.file("worker.lock")?).await?;
@@ -451,6 +479,7 @@ impl Service {
         let mut status = Status {
             state: Phase::Starting,
             pid: process::id(),
+            webrtc: verbose.then(Vec::new),
             local_only,
             discoverable,
             endpoint: None,
@@ -464,20 +493,33 @@ impl Service {
                 _ = &mut shutdown => return Ok(()),
                 ready = signals.take_turn(&turn) => if !ready? { return Ok(()); }
             }
-            let client = Client::open_as(paths.clone(), local_only, OWNER)?;
+            let mut client = Client::open_as(paths.clone(), local_only, OWNER)?;
+            let mut samples = verbose.then(|| client.observe_browser());
             status.state = Phase::Starting;
             self.save(&status)?;
             let mut action = Ok(Action::Stop);
             let error = std::cell::Cell::new(None);
+            let current = std::cell::RefCell::new(&mut status);
+            let refresh = || {
+                let Some(rx) = &mut samples else { return };
+                let mut status = current.borrow_mut();
+                if let Some(recent) = &mut status.webrtc
+                    && collect_samples(recent, rx)
+                {
+                    // A failed diagnostic write must not interrupt seeding.
+                    let _ = self.save(&status);
+                }
+            };
             let until = async {
                 tokio::select! {
                     _ = &mut shutdown => {},
-                    next = signals.wait(&error) => action = next,
+                    next = signals.wait(&error, refresh) => action = next,
                 }
             };
             client
                 .seed_with_discovery(&[], None, discoverable, until, |event| {
                     if let Event::Serving { id, address } = event {
+                        let mut status = current.borrow_mut();
                         status.state = Phase::Sharing;
                         status.endpoint = Some(id);
                         status.address = local_only.then_some(address);
@@ -490,12 +532,33 @@ impl Service {
                 return Ok(());
             }
             status.state = Phase::Paused;
+            if let Some(recent) = &mut status.webrtc {
+                recent.clear();
+            }
             status.endpoint = None;
             status.address = None;
             self.save(&status)?;
             drop(turn);
         }
     }
+}
+
+// One latest sample per session, bounded even under rapid reconnects.
+fn collect_samples(
+    recent: &mut Vec<BrowserStats>,
+    rx: &mut tokio::sync::mpsc::Receiver<BrowserStats>,
+) -> bool {
+    let mut changed = false;
+    for _ in 0..rx.max_capacity() {
+        let Ok(sample) = rx.try_recv() else { break };
+        recent.retain(|s| s.session != sample.session);
+        if recent.len() == 8 {
+            recent.remove(0);
+        }
+        recent.push(sample);
+        changed = true;
+    }
+    changed
 }
 
 enum Action {
@@ -527,7 +590,11 @@ impl Signals {
         }
     }
 
-    async fn wait(&self, error: &std::cell::Cell<Option<anyhow::Error>>) -> Result<Action> {
+    async fn wait(
+        &self,
+        error: &std::cell::Cell<Option<anyhow::Error>>,
+        mut refresh: impl FnMut(),
+    ) -> Result<Action> {
         loop {
             if let Some(e) = error.take() {
                 return Err(e);
@@ -538,6 +605,7 @@ impl Signals {
             if held(&self.request)? {
                 return Ok(Action::Pause);
             }
+            refresh();
             sleep(POLL).await;
         }
     }
@@ -546,6 +614,33 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_retains_only_the_latest_sample_of_eight_recent_sessions() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut recent = Vec::new();
+        assert!(!collect_samples(&mut recent, &mut rx));
+        for session in 1..=9 {
+            tx.try_send(BrowserStats {
+                session,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        tx.try_send(BrowserStats {
+            session: 2,
+            closed: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(collect_samples(&mut recent, &mut rx));
+        assert_eq!(
+            recent.iter().map(|s| s.session).collect::<Vec<_>>(),
+            [3, 4, 5, 6, 7, 8, 9, 2]
+        );
+        assert!(recent.last().unwrap().closed);
+        assert!(!collect_samples(&mut recent, &mut rx));
+    }
+
     #[test]
     fn only_transient_windows_status_conflicts_have_a_bounded_retry() {
         for code in [5, 32, 33] {
@@ -589,6 +684,7 @@ mod tests {
         let local = Status {
             state: Phase::Sharing,
             pid: 1,
+            webrtc: None,
             local_only: true,
             discoverable: false,
             endpoint: None,

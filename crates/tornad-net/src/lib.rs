@@ -1,6 +1,7 @@
 //! Iroh blob transport and authenticated pkarr source discovery.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 mod browser;
+pub use browser::BrowserStats;
 mod discovery;
 mod identity;
 mod node;
