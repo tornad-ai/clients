@@ -311,6 +311,20 @@
       await sync(false);
     });
   }
+  // A control can disappear after the first click (e.g. closing quick find).
+  // Keep the rest of that native multi-click on the original control.
+  let firstControl: WeakRef<Element> | undefined;
+  function guardClick(event: MouseEvent) {
+    if (!event.detail || !(event.target instanceof Element)) return;
+    const control = event.target.closest('button, summary, tbody tr');
+    if (event.detail === 1) {
+      firstControl = control ? new WeakRef(control) : undefined;
+    } else if (control && firstControl && control !== firstControl.deref()) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }
+
   function keys(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -363,7 +377,7 @@
   });
 </script>
 
-<svelte:window onkeydown={keys} />
+<svelte:window onkeydown={keys} onclickcapture={guardClick} />
 
 <div class="app" class:comfortable={!compact} inert={palette}>
   <Sidebar

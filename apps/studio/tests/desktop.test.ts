@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, expect, test, vi } from 'vitest';
 import type { Installed, SearchHit } from '@tornad/ui';
+import capability from '../src-tauri/capabilities/default.json';
+import config from '../src-tauri/tauri.conf.json';
 import App from '../src/App.svelte';
 import { api } from '../src/lib/api';
 
@@ -216,4 +218,66 @@ test('legacy downloads stay off until the exact version is selected for sharing'
   await waitFor(() =>
     expect(control.getAttribute('aria-checked')).toBe('true'),
   );
+});
+
+test('closing quick find with a double click does not activate Get behind it', async () => {
+  render(App);
+  const get = await button('Get team/Sketch');
+  await fireEvent.keyDown(window, { metaKey: true, key: 'k' });
+  await fireEvent.click(await button('Close search'), { detail: 1 });
+  expect(screen.queryByRole('combobox')).toBeNull();
+
+  // The second click in the same gesture now lands on the exposed row.
+  await fireEvent.click(get, { detail: 2 });
+  expect(api.install).not.toHaveBeenCalled();
+  await fireEvent.click(get, { detail: 1 });
+  expect(api.install).toHaveBeenCalledOnce();
+});
+
+test('repeated clicks on one button and keyboard actions still work', async () => {
+  render(App);
+  await button('Get team/Sketch');
+  const theme = await button(/^Use (light|dark) theme$/);
+  const label = theme.getAttribute('aria-label');
+  await fireEvent.click(theme, { detail: 1 });
+  expect(theme.getAttribute('aria-label')).not.toBe(label);
+  await fireEvent.click(theme, { detail: 2 });
+  expect(theme.getAttribute('aria-label')).toBe(label);
+
+  await fireEvent.click(await button('Settings'), { detail: 0 });
+  expect(await screen.findByRole('heading', { name: 'Settings' })).toBeTruthy();
+});
+
+test('a click on model metadata opens its own row and leaves Get independent', async () => {
+  const other = hit('first', second.id, 'team/Other');
+  vi.mocked(api.search).mockResolvedValue([first, other]);
+  render(App);
+  const target = await button('Open team/Other');
+  const row = target.closest('tr')!;
+  await fireEvent.click(row.querySelector('td:nth-child(2) span')!);
+  expect(await screen.findByRole('heading', { name: /Other/ })).toBeTruthy();
+  expect(api.install).not.toHaveBeenCalled();
+
+  await click('Back to Discover');
+  await click('Get team/Sketch');
+  expect(api.install).toHaveBeenCalledWith('tornad:' + first.id);
+  expect(screen.queryByRole('button', { name: 'Back to Discover' })).toBeNull();
+});
+
+test('the main window allows dragging from the title and brand', async () => {
+  const { container } = render(App);
+  await button('Get team/Sketch');
+  const main = config.app.windows.find((window) => window.label === 'main')!;
+  expect(capability.windows).toContain(main.label);
+  expect(capability.permissions).toContain('core:window:allow-start-dragging');
+  for (const selector of ['main > header', 'header h1', 'aside .brand']) {
+    expect(
+      container.querySelector(selector)?.hasAttribute('data-tauri-drag-region'),
+    ).toBe(true);
+  }
+  expect(
+    container.querySelector(
+      'button[data-tauri-drag-region],input[data-tauri-drag-region]',
+    ),
+  ).toBeNull();
 });
