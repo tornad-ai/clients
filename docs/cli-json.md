@@ -4,7 +4,11 @@
 write one JSON line to stdout: `{"v":1,"data":...}`. Runtime errors write
 `{"v":1,"error":{"message":"..."}}` to stderr and exit 1. Argument errors use
 clap's diagnostics and exit 2; `--help` and `--version` use their conventional text
-output. Diagnostics selected by `-v/-vv` are separate tracing text on stderr.
+output. Seeding with `--verbose` or `-v` emits browser samples on stderr as
+`{"v":1,"event":{"type":"webrtc","stats":{...}}}`. A verbose detached worker
+includes a `webrtc` array in verbose status results only. See
+[browser statistics](network-testing.md#browser-upload-statistics).
+Other commands with `-v` and all commands with `-vv` may emit tracing text on stderr.
 
 Search, list, remove and source management commands return arrays. Info and get
 return objects. `source keygen` returns the public key and key file path. `source publish` returns a signed catalog pointer. With `--serve`, the pointer is emitted

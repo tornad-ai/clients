@@ -14,7 +14,7 @@ use tornad_client::{Client, ContentId, DownloadOptions, Paths, Source};
 async fn main() {
     let cli = Cli::parse();
     tracing_subscriber::fmt()
-        .with_env_filter(log_filter(cli.verbose))
+        .with_env_filter(log_filter(cli.verbose, seeds(&cli.command)))
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
@@ -54,16 +54,21 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
     let service = background::Service::new(&paths);
     let access = match &cli.command {
         Command::SeedWorker { discoverable } => {
-            return service.run(paths, cli.local_only, *discoverable).await;
+            return service
+                .run(paths, cli.local_only, *discoverable, cli.verbose > 0)
+                .await;
         }
-        Command::Seed { status: true, .. } => return service.show(cli.json),
+        Command::Seed { status: true, .. } => return service.show(cli.json, cli.verbose > 0),
         Command::Seed { stop: true, .. } => return service.stop(cli.json).await,
         Command::Seed {
             background: true,
             discoverable,
             ..
         } => {
-            return service.start(cli, *discoverable).await?.print(cli.json);
+            return service
+                .start(cli, *discoverable)
+                .await?
+                .print(cli.json, cli.verbose > 0);
         }
         Command::List => {
             let entries = paths.installed()?;
@@ -82,6 +87,15 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
         _ => None,
     };
     let mut client = Client::open(paths, cli.local_only)?;
+    if cli.verbose > 0 && !cli.local_only && seeds(&cli.command) {
+        let mut samples = client.observe_browser();
+        let json = cli.json;
+        tokio::spawn(async move {
+            while let Some(sample) = samples.recv().await {
+                output::browser(&sample, json);
+            }
+        });
+    }
     let progress = output::Progress::new(cli.json);
     match &cli.command {
         Command::Source { action } => {
@@ -573,12 +587,24 @@ fn open_browser(url: &str) {
         .stderr(std::process::Stdio::null())
         .spawn();
 }
-fn log_filter(verbosity: u8) -> &'static str {
+fn seeds(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Seed { .. }
+            | Command::SeedWorker { .. }
+            | Command::Source {
+                action: SourceCommand::Publish { serve: true, .. }
+                    | SourceCommand::Replicate { once: false, .. }
+            }
+    )
+}
+
+fn log_filter(verbosity: u8, seeding: bool) -> &'static str {
     match verbosity {
-        0 => {
+        1 if !seeding => "info",
+        0 | 1 => {
             "error,tornad=warn,tornad_client=warn,tornad_core=warn,tornad_catalog=warn,tornad_net=warn"
         }
-        1 => "info",
         _ => "debug",
     }
 }
@@ -617,12 +643,17 @@ mod logging_tests {
         }
     }
     #[test]
-    fn third_party_warnings_are_hidden_until_verbose() {
-        for (verbosity, expected) in [(0, false), (1, true), (2, true)] {
+    fn browser_stats_do_not_enable_third_party_logs() {
+        for (verbosity, seeding, expected) in [
+            (0, false, false),
+            (1, false, true),
+            (1, true, false),
+            (2, true, true),
+        ] {
             let output = Capture(Arc::default());
             let writer = output.clone();
             let subscriber = tracing_subscriber::fmt()
-                .with_env_filter(log_filter(verbosity))
+                .with_env_filter(log_filter(verbosity, seeding))
                 .with_ansi(false)
                 .without_time()
                 .with_writer(move || writer.clone())

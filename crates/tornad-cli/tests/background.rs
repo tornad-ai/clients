@@ -226,3 +226,26 @@ fn repeated_windows_handoffs() {
         two_downloads_are_reseeded_after_the_original_peer_stops();
     }
 }
+
+#[test]
+fn verbose_worker_exposes_diagnostics_only_on_request() {
+    let home = Home::new();
+    let started = home.ok(&["seed", "--background", "--verbose"]);
+    assert_eq!(started["webrtc"], serde_json::json!([]));
+    let regular = home.ready();
+    assert!(regular.get("webrtc").is_none());
+    let verbose = home.ok(&["--verbose", "seed", "--status"]);
+    assert_eq!(verbose["pid"], regular["pid"]);
+    assert_eq!(verbose["webrtc"], serde_json::json!([]));
+    home.ok(&["seed", "--stop"]);
+    home.ok(&["seed", "--background"]);
+    home.ready();
+    let again = home.run(&["seed", "--background", "--verbose"]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("--stop"));
+    assert!(
+        home.ok(&["seed", "--status", "--verbose"])
+            .get("webrtc")
+            .is_none()
+    );
+}

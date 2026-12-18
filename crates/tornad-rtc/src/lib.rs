@@ -6,7 +6,7 @@ mod sdp;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
     endpoint::{
-        presets,
+        AckFrequencyConfig, presets,
         transports::{CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit},
     },
 };
@@ -14,7 +14,10 @@ use iroh_base::CustomAddr;
 pub use sdp::{answer, description, local_name};
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
 };
 use tokio::sync::mpsc;
@@ -34,6 +37,8 @@ pub struct Link {
     pub inbound: mpsc::Sender<Vec<u8>>,
     /// Outgoing messages for the data channel.
     pub outbound: mpsc::Receiver<Vec<u8>>,
+    /// Local datagrams discarded when the channel sender fell behind.
+    pub outbound_drops: Arc<AtomicUsize>,
 }
 
 /// Address the provider by its authenticated endpoint key on this channel.
@@ -50,23 +55,60 @@ struct Pipe {
     side: u8,
     local: n0_watcher::Watchable<Vec<CustomAddr>>,
     outbound: mpsc::Sender<Payload>,
+    outbound_drops: Arc<AtomicUsize>,
     inbound: Arc<Mutex<mpsc::Receiver<Payload>>>,
 }
 /// Bind with the same identity used to authenticate signaling. Only the
 /// seeder accepts incoming connections.
 pub async fn bind(key: SecretKey, accept: Option<&[u8]>) -> io::Result<Link> {
+    bind_channel(key, accept, false).await
+}
+
+/// Largest QUIC datagram carried by a single DATA chunk on a probed path.
+pub const PROBE_SIZE: u16 = 1200;
+
+/// Bind a seeder for a peer that negotiated the full-size channel probe.
+pub async fn bind_probed(key: SecretKey, alpn: &[u8]) -> io::Result<Link> {
+    bind_channel(key, Some(alpn), true).await
+}
+
+async fn bind_channel(key: SecretKey, accept: Option<&[u8]>, probed: bool) -> io::Result<Link> {
     let side = u8::from(accept.is_some());
     let (tx, rx) = mpsc::channel(512);
-    let (out, wire) = mpsc::channel(512);
+    // Allow one additional WebRTC send buffer of bursts on the seeder.
+    // 1024 full packets cost at most 1.2 MiB per probed connection.
+    let (out, wire) = mpsc::channel(if probed { 1024 } else { 512 });
+    let outbound_drops = Arc::default();
     let p = Pipe {
+        outbound_drops: Arc::clone(&outbound_drops),
         side,
         local: n0_watcher::Watchable::new(vec![address(side)]),
         outbound: out,
         inbound: Arc::new(Mutex::new(rx)),
     };
     let ep = Endpoint::builder(presets::Minimal).clear_relay_transports();
+    #[cfg(target_arch = "wasm32")]
+    let ep = ep.crypto_provider(Arc::new(browser::crypto()));
     #[cfg(not(target_arch = "wasm32"))]
     let ep = ep.clear_ip_transports();
+    let ep = if probed {
+        // The channel can deliver larger messages via fragmentation, so QUIC's
+        // normal MTU discovery would immediately undo the alignment.
+        // Each QUIC ACK crosses the data channel in the reverse direction.
+        // Ask for one per eight packets, with a short deadline for small replies.
+        let mut acks = AckFrequencyConfig::default();
+        acks.ack_eliciting_threshold(7u32.into())
+            .max_ack_delay(Some(std::time::Duration::from_millis(5)));
+        ep.transport_config(
+            iroh::endpoint::QuicTransportConfig::builder()
+                .initial_mtu(PROBE_SIZE)
+                .mtu_discovery_config(None)
+                .ack_frequency_config(Some(acks))
+                .build(),
+        )
+    } else {
+        ep
+    };
     let endpoint = ep
         .secret_key(key)
         .alpns(accept.into_iter().map(<[u8]>::to_vec).collect())
@@ -78,6 +120,7 @@ pub async fn bind(key: SecretKey, accept: Option<&[u8]>) -> io::Result<Link> {
         endpoint,
         inbound: tx,
         outbound: wire,
+        outbound_drops,
     })
 }
 impl CustomTransport for Pipe {
@@ -139,12 +182,78 @@ impl CustomSender for Pipe {
             .contents
             .chunks(tx.segment_size.unwrap_or(tx.contents.len()).max(1))
         {
-            // Full queues model packet loss. QUIC handles congestion and retries.
-            if let Err(mpsc::error::TrySendError::Closed(_)) = self.outbound.try_send(data.to_vec())
-            {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            }
+            // Reserve before allocating. A full bounded queue still models
+            // packet loss; iroh 1.4 does not retry pending custom sends.
+            self.enqueue(data)?;
         }
         Poll::Ready(Ok(()))
+    }
+}
+impl Pipe {
+    fn enqueue(&self, data: &[u8]) -> io::Result<()> {
+        match self.outbound.try_reserve() {
+            Ok(slot) => slot.send(data.to_vec()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.outbound_drops.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn only_full_queues_count_as_local_packet_loss() {
+    let (outbound, mut rx) = mpsc::channel(1);
+    let pipe = Pipe {
+        side: 1,
+        local: n0_watcher::Watchable::new(vec![address(1)]),
+        outbound,
+        outbound_drops: Arc::default(),
+        inbound: Arc::new(Mutex::new(mpsc::channel(1).1)),
+    };
+    assert!(pipe.enqueue(&[1]).is_ok());
+    assert!(pipe.clone().enqueue(&[2]).is_ok());
+    assert_eq!(rx.try_recv().ok(), Some(vec![1]));
+    drop(rx);
+    assert_eq!(
+        pipe.enqueue(&[3]).err().map(|e| e.kind()),
+        Some(io::ErrorKind::BrokenPipe)
+    );
+    assert_eq!(pipe.outbound_drops.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser {
+    use rustls::{CipherSuite, crypto::CryptoProvider};
+
+    #[allow(
+        deprecated,
+        reason = "Use the same ring provider as iroh 1.4's Minimal preset"
+    )]
+    pub(super) fn crypto() -> CryptoProvider {
+        // Wasm lacks native AES instructions. Keep every fallback, including
+        // AES-128-GCM for QUIC Initial packets, in its original relative order.
+        let mut provider = rustls::crypto::ring::default_provider();
+        provider
+            .cipher_suites
+            .sort_by_key(|suite| suite.suite() != CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+        provider
+    }
+
+    #[test]
+    fn prefer_chacha_without_changing_the_other_suites() {
+        let suites: Vec<_> = crypto().cipher_suites.iter().map(|s| s.suite()).collect();
+        let chacha = CipherSuite::TLS13_CHACHA20_POLY1305_SHA256;
+        assert_eq!(suites.first(), Some(&chacha));
+        let fallback: Vec<_> = rustls::crypto::ring::DEFAULT_CIPHER_SUITES
+            .iter()
+            .map(|s| s.suite())
+            .filter(|&s| s != chacha)
+            .collect();
+        assert_eq!(suites[1..], fallback);
+        assert!(fallback.contains(&CipherSuite::TLS13_AES_128_GCM_SHA256));
     }
 }

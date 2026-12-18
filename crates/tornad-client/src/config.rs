@@ -55,6 +55,7 @@ pub struct Client {
     pub(crate) paths: Paths,
     pub(crate) config: Config,
     pub(crate) local_only: bool,
+    pub(crate) browser_stats: Option<tokio::sync::mpsc::Sender<crate::BrowserStats>>,
     _lock: File,
 }
 /// Alias of the catalog tornad.ai signs, trusted by every new home.
@@ -121,6 +122,7 @@ impl Client {
             paths,
             config,
             local_only,
+            browser_stats: None,
             _lock: lock,
         })
     }

@@ -19,3 +19,9 @@ iroh-base = "=1.4.1"
 n0-watcher = "1"
 noq-udp = "=1.4.0"
 tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rustls.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true

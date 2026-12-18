@@ -90,6 +90,11 @@ Without a public listing you can still give a peer the endpoint ID from
 - A failed download never starts a new worker. If the worker exits, check
   `tornad seed --status` and run `tornad seed` in the foreground for diagnostics.
 
+For [browser transfer diagnostics](docs/network-testing.md#browser-upload-statistics),
+run `tornad seed --verbose` with your usual options. For a detached worker,
+start it with `tornad seed --background --verbose` and check
+`tornad seed --status --verbose`. Keep the same home and listing preference.
+
 ## Publish a team catalog
 
 Open **Sources → Publish a source** in [Studio](apps/studio/README.md), or put each model

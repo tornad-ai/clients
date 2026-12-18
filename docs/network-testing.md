@@ -83,3 +83,69 @@ content hash, reject a second unshared blob, cancel a transfer and pause
 sharing. Repeat with the browser using a TURN allocation and with outbound
 UDP blocked on the seeder. Monitor model traffic separately from signaling.
 Never record SDP, site credentials or network addresses in test reports.
+
+### Direct channel packet size
+
+A direct offer can end with the signaling attribute `a=x-tornad-probe:1200`.
+Both peers strip this attribute before passing SDP to WebRTC. An upgraded
+seeder echoes the attribute and sets the SCTP packet budget to 1,228 bytes.
+Before QUIC starts, the browser sends one zero byte. The seeder replies once
+with 1,200 zero bytes. This tests the download direction on the selected path.
+Only then does the browser open the authenticated iroh connection. The seeder
+limits QUIC datagrams to 1,200 bytes so each fits in one SCTP DATA chunk.
+
+On this path the seeder asks QUIC to acknowledge every eight packets or
+after 5 ms, whichever comes first. Loss and reordering can trigger earlier
+acknowledgements. Compare return datagrams and verified throughput with
+and without controlled loss. Keep the same payload and route across trials.
+
+Test an older browser and an older seeder separately. Both should transfer using
+the default packet sizes. For a failed probe, drop the reply in a test worker
+and verify one new direct negotiation without the attribute before any TURN
+request or file write. A cancelled download must not reconnect. TURN uses the
+original settings. Test tunnel paths separately and record the result if the
+path changes after the probe.
+
+### Browser QUIC cipher preference
+
+The Wasm content endpoint offers TLS 1.3 ChaCha20-Poly1305 first. All other
+suites keep their relative order. Signaling and native endpoints keep the
+iroh defaults. Test with both a default seeder and an AES-only test peer.
+Compare verified bytes and elapsed time after setup on the same path,
+alternating builds. Check disk writes separately from an in-memory sink.
+
+### Browser upload statistics
+
+Use the same home, report and listing flags as the existing service. Add
+`--verbose` to the foreground seeder or to the command that starts the worker.
+A running worker needs a restart to enable recording. For a detached seeder
+already listed publicly, use the following sequence after updating the binary.
+
+```sh
+tornad seed --stop
+tornad seed --background --discoverable --verbose
+tornad seed --status --verbose
+```
+
+Omit `--discoverable` for an unlisted worker. Repeat the status command during
+the browser transfer. The worker keeps only the last sample for up to eight
+recent sessions in its local status file. A new worker starts empty. Status
+reads leave transfers running. In the foreground, `tornad seed --verbose` prints
+one line on authentication, every two seconds and on close. Samples are best
+effort. A slow reader can miss updates. Share only lines beginning with
+`WebRTC #`. Other output can contain peer addresses, especially with `-vv`.
+
+- `session` is local to this process. `probed` signals a successful direct
+  packet probe. Legacy settings also apply to TURN. `setup_ms` includes signaling
+  and authentication. `elapsed_ms` starts at authentication. A closed connection
+  does not prove a successful file download.
+- `quic_bytes` includes protocol traffic and retransmissions. The sampled
+  `bytes_per_second` uses the last interval, printed in decimal MB/s.
+  Compare with verified file bytes divided by browser transfer time.
+- `sent`, `lost` and `acks` count sent packets, packets QUIC declared lost
+  and received ACK frames since connection start. Loss can include reordering.
+  `tx_drops` and `rx_drops` count local datagrams discarded by full queues.
+- `rtt_us` is the smoothed QUIC round trip. `cwnd` and `mtu` are the congestion
+  window and QUIC datagram limit in bytes. `sctp_pending` samples outstanding
+  WebRTC bytes against a 524,288-byte send budget. Unavailable readings appear
+  as `-` or JSON null.

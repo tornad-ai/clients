@@ -21,7 +21,7 @@ pub use mirror::{MirrorLine, MirrorSummary, Refused, readme_license, retain, wal
 pub use publish::{Credentials, DeviceCode, Published, PushSummary, Pushed};
 pub use report::{Challenge, report_url, seeder_counts};
 pub use source_publish::{SignedCatalog, sign_catalog, sign_snapshot};
-pub use tornad_net::{create_source_key, read_source_key};
+pub use tornad_net::{BrowserStats, create_source_key, read_source_key};
 mod view;
 pub use view::{ModelDetail, SearchHit, SourceView};
 #[cfg(feature = "ts")]

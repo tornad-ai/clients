@@ -1,6 +1,7 @@
 //! Browser negotiation uses one short iroh stream. The data endpoint has
 //! exactly one transport and shares the normal provider's authorization hook.
-use bytes::BytesMut;
+mod stats;
+use bytes::{Bytes, BytesMut};
 use iroh::{
     SecretKey,
     endpoint::Connection,
@@ -8,12 +9,20 @@ use iroh::{
 };
 use iroh_blobs::BlobsProtocol;
 use rtc_ice::mdns::MulticastDnsMode;
-use std::{io, sync::Arc, time::Duration};
+pub use stats::BrowserStats;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio::{
     sync::{Notify, Semaphore, mpsc},
     time::timeout,
 };
-use tornad_rtc::{Link, MAX_PACKET, MAX_SDP, description};
+use tornad_rtc::{Link, MAX_PACKET, MAX_SDP, PROBE_SIZE, description};
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent},
     peer_connection::{
@@ -24,11 +33,51 @@ use webrtc::{
 
 const SETUP: Duration = Duration::from_secs(12);
 
+// Signaling-only attribute. Older peers strip it before processing SDP.
+const PROBE: &str = "a=x-tornad-probe:1200\r\n";
+const SCTP_HEADERS: u32 = 12 + 16;
+
+fn requests_probe(raw: &str, filtered: &str) -> bool {
+    raw.strip_suffix(PROBE)
+        .is_some_and(|sdp| sdp.ends_with("\r\n"))
+        && filtered.len() + PROBE.len() <= MAX_SDP
+        && !filtered
+            .lines()
+            .any(|line| line.starts_with("a=candidate:") && line.ends_with(" typ relay"))
+}
+
+fn append_probe(answer: &mut String) -> io::Result<()> {
+    if answer.len() + PROBE.len() > MAX_SDP {
+        return Err(invalid(()));
+    }
+    answer.push_str(PROBE);
+    Ok(())
+}
+
+async fn probe_path(dc: &dyn DataChannel) -> io::Result<()> {
+    while let Some(event) = dc.poll().await {
+        match event {
+            DataChannelEvent::OnOpen => {}
+            DataChannelEvent::OnMessage(msg) if msg.data.as_ref() == [0] => {
+                // One response per negotiated channel, before any QUIC data.
+                return dc
+                    .send(BytesMut::zeroed(PROBE_SIZE.into()))
+                    .await
+                    .map_err(invalid);
+            }
+            DataChannelEvent::OnBufferedAmountLow | DataChannelEvent::OnBufferedAmountHigh => {}
+            _ => break,
+        }
+    }
+    Err(invalid(()))
+}
+
 pub(crate) struct Browser {
     key: SecretKey,
     blobs: BlobsProtocol,
     stun: Option<String>,
     slots: Semaphore,
+    stats: Option<mpsc::Sender<BrowserStats>>,
 }
 
 impl std::fmt::Debug for Browser {
@@ -38,12 +87,18 @@ impl std::fmt::Debug for Browser {
 }
 
 impl Browser {
-    pub(crate) fn new(key: SecretKey, blobs: BlobsProtocol, stun: Option<String>) -> Self {
+    pub(crate) fn new(
+        key: SecretKey,
+        blobs: BlobsProtocol,
+        stun: Option<String>,
+        stats: Option<mpsc::Sender<BrowserStats>>,
+    ) -> Self {
         Self {
             key,
             blobs,
             stun,
             slots: Semaphore::new(8),
+            stats,
         }
     }
 }
@@ -85,14 +140,16 @@ impl ProtocolHandler for Browser {
         let Ok(_slot) = self.slots.try_acquire() else {
             return Ok(());
         };
+        let started = Instant::now();
         let remote = control.remote_id();
-        let (mut send, offer) = timeout(SETUP, async {
+        let (mut send, offer, probe) = timeout(SETUP, async {
             let (send, mut recv) = control.accept_bi().await.map_err(invalid)?;
             let raw = recv.read_to_end(MAX_SDP).await.map_err(invalid)?;
-            let text = description(std::str::from_utf8(&raw).map_err(invalid)?)
-                .ok_or_else(|| invalid(()))?;
+            let raw = std::str::from_utf8(&raw).map_err(invalid)?;
+            let text = description(raw).ok_or_else(|| invalid(()))?;
+            let probe = requests_probe(raw, &text);
             let offer = RTCSessionDescription::offer(text).map_err(invalid)?;
-            io::Result::Ok((send, offer))
+            io::Result::Ok((send, offer, probe))
         })
         .await
         .map_err(invalid)??;
@@ -111,6 +168,9 @@ impl ProtocolHandler for Browser {
             })
             .collect();
         let mut settings = SettingEngineBuilder::new();
+        if probe {
+            settings = settings.with_sctp_mtu(u32::from(PROBE_SIZE) + SCTP_HEADERS);
+        }
         if let Some(ip) = multicast_interface() {
             settings = settings
                 .with_multicast_dns_mode(MulticastDnsMode::QueryAndGather)
@@ -137,17 +197,25 @@ impl ProtocolHandler for Browser {
             pc.set_local_description(answer).await.map_err(invalid)?;
             let _ = timeout(Duration::from_secs(3), events.gathered.notified()).await;
             let answer = pc.local_description().await.ok_or_else(|| invalid(()))?;
-            let text = tornad_rtc::answer(&answer.sdp, remote).ok_or_else(|| invalid(()))?;
+            let mut text = tornad_rtc::answer(&answer.sdp, remote).ok_or_else(|| invalid(()))?;
+            if probe {
+                append_probe(&mut text)?;
+            }
             send.write_all(text.as_bytes()).await.map_err(invalid)?;
             send.finish().map_err(invalid)?;
             let dc = incoming.recv().await.ok_or_else(|| invalid(()))?;
-            let link = tornad_rtc::bind(self.key.clone(), Some(iroh_blobs::ALPN)).await?;
+            let link = if probe {
+                probe_path(dc.as_ref()).await?;
+                tornad_rtc::bind_probed(self.key.clone(), iroh_blobs::ALPN).await?
+            } else {
+                tornad_rtc::bind(self.key.clone(), Some(iroh_blobs::ALPN)).await?
+            };
             io::Result::Ok((dc, link))
         })
         .await;
         drop(control);
         let result = match setup {
-            Ok(Ok((dc, link))) => self.serve(dc, link, remote).await,
+            Ok(Ok((dc, link))) => self.serve(dc, link, remote, probe, started).await,
             Ok(Err(err)) => Err(err.into()),
             Err(_) => Ok(()),
         };
@@ -162,19 +230,29 @@ impl Browser {
         dc: Arc<dyn DataChannel>,
         link: Link,
         remote: iroh::EndpointId,
+        probe: bool,
+        started: Instant,
     ) -> Result<(), AcceptError> {
         let Link {
             endpoint,
             inbound,
             mut outbound,
+            outbound_drops,
         } = link;
+        let inbound_drops = AtomicUsize::new(0);
         let receive = async {
             while let Some(event) = dc.poll().await {
                 match event {
                     DataChannelEvent::OnMessage(msg)
                         if !msg.data.is_empty() && msg.data.len() <= MAX_PACKET =>
                     {
-                        let _ = inbound.try_send(msg.data.to_vec());
+                        match inbound.try_reserve() {
+                            Ok(slot) => slot.send(msg.data.to_vec()),
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                inbound_drops.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
                     }
                     DataChannelEvent::OnOpen => {}
                     DataChannelEvent::OnClose
@@ -186,7 +264,7 @@ impl Browser {
         };
         let transmit = async {
             while let Some(packet) = outbound.recv().await {
-                if dc.send(BytesMut::from(packet.as_slice())).await.is_err() {
+                if dc.send(Bytes::from(packet).into()).await.is_err() {
                     break;
                 }
             }
@@ -197,7 +275,23 @@ impl Browser {
                 .ok()
                 .flatten();
             match connection {
-                Some(conn) if conn.remote_id() == remote => self.blobs.accept(conn).await,
+                Some(conn) if conn.remote_id() == remote => {
+                    let Some(tx) = self.stats.as_ref().filter(|tx| !tx.is_closed()) else {
+                        return self.blobs.accept(conn).await;
+                    };
+                    let monitor = stats::Monitor::new(
+                        &conn,
+                        tx,
+                        probe,
+                        started.elapsed(),
+                        &outbound_drops,
+                        &inbound_drops,
+                    );
+                    tokio::select! {
+                        result = self.blobs.accept(conn.clone()) => result,
+                        never = monitor.watch(dc.as_ref()) => never,
+                    }
+                }
                 _ => Err(invalid(()).into()),
             }
         };
@@ -218,33 +312,102 @@ mod tests {
     use iroh_blobs::{get::request::get_blob, store::mem::MemStore};
     use tornad_core::ContentId;
 
+    #[test]
+    fn only_direct_offers_can_opt_in() {
+        let media = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+        let relay = "a=candidate:1 1 udp 12 8.8.8.8 4400 typ relay raddr 0.0.0.0 rport 0\r\n";
+        for (attr, expected) in [
+            (PROBE, true),
+            ("", false),
+            ("a=x-tornad-probe:1400\r\n", false),
+        ] {
+            let raw = format!("{media}{attr}");
+            assert_eq!(requests_probe(&raw, &description(&raw).unwrap()), expected);
+        }
+        let raw = format!("{media}{relay}{PROBE}");
+        assert!(!requests_probe(&raw, &description(&raw).unwrap()));
+    }
+
+    #[test]
+    fn probe_reply_respects_the_signaling_limit() {
+        let mut text = "x".repeat(MAX_SDP - PROBE.len());
+        append_probe(&mut text).unwrap();
+        assert_eq!(text.len(), MAX_SDP);
+        assert!(append_probe(&mut text).is_err());
+        assert_eq!(text.len(), MAX_SDP);
+    }
+
     #[tokio::test]
-    async fn channel_authenticates_the_peer_and_enforces_sharing() {
+    async fn aligned_channel_recovers_loss_with_fewer_acknowledgements() {
+        check_channel(true).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_channel_enforces_sharing() {
+        check_channel(false).await;
+    }
+
+    async fn check_channel(probed: bool) {
         let store = MemStore::new();
-        let data = vec![47; 256 * 1024];
+        let data = vec![47; 4 * 1024 * 1024];
         let public = store.blobs().add_slice(&data).await.unwrap();
         let private = store.blobs().add_slice(b"private").await.unwrap();
         let policy = Sharing::default();
         policy.activate([ContentId::of(&data)].into()).unwrap();
         let blobs = BlobsProtocol::new(&store, Some(policy.intercept()));
-        let mut provider = tornad_rtc::bind(SecretKey::generate(), Some(iroh_blobs::ALPN))
-            .await
-            .unwrap();
+        let mut provider = if probed {
+            tornad_rtc::bind_probed(SecretKey::generate(), iroh_blobs::ALPN)
+                .await
+                .unwrap()
+        } else {
+            tornad_rtc::bind(SecretKey::generate(), Some(iroh_blobs::ALPN))
+                .await
+                .unwrap()
+        };
         let mut client = tornad_rtc::bind(SecretKey::generate(), None).await.unwrap();
         let addr = tornad_rtc::provider(provider.endpoint.id());
         let client_id = client.endpoint.id();
+        let dropped = std::cell::Cell::new(false);
         let forward = async {
+            let mut full_packets = 0;
             loop {
                 tokio::select! {
-                    Some(packet) = provider.outbound.recv() => client.inbound.send(packet).await.unwrap(),
+                    Some(packet) = provider.outbound.recv() => {
+                        if probed {
+                            assert!(
+                                packet.len() <= usize::from(PROBE_SIZE),
+                                "oversized datagram: {}",
+                                packet.len()
+                            );
+                            // Drop full-sized datagrams during the transfer, after setup.
+                            if packet.len() == usize::from(PROBE_SIZE) {
+                                full_packets += 1;
+                                if full_packets % 331 == 0 {
+                                    dropped.set(true);
+                                    continue;
+                                }
+                            }
+                        }
+                        client.inbound.send(packet).await.unwrap();
+                    },
                     Some(packet) = client.outbound.recv() => provider.inbound.send(packet).await.unwrap(),
                 }
             }
         };
+        let (tx, mut rx) = mpsc::channel(2);
+        let inbound_drops = AtomicUsize::new(0);
         let serve = async {
             let conn = provider.endpoint.accept().await.unwrap().await.unwrap();
             assert_eq!(conn.remote_id(), client_id);
-            blobs.accept(conn).await.unwrap();
+            let _monitor = stats::Monitor::new(
+                &conn,
+                &tx,
+                probed,
+                Duration::from_millis(32),
+                &provider.outbound_drops,
+                &inbound_drops,
+            );
+            blobs.accept(conn.clone()).await.unwrap();
         };
         let fetch = async {
             let conn = client
@@ -256,12 +419,31 @@ mod tests {
                 get_blob(conn.clone(), public.hash).bytes().await.unwrap(),
                 data
             );
+            let stats = conn.stats();
+            assert_eq!(stats.frame_rx.ack_frequency > 0, probed);
+            if probed {
+                assert!(dropped.get());
+                // Check the actual return traffic, including recovery packets.
+                assert!(stats.udp_tx.datagrams * 3 < stats.udp_rx.datagrams);
+            }
             assert!(get_blob(conn, private.hash).bytes().await.is_err());
         };
         tokio::select! {
             _ = forward => panic!("channel closed"),
             _ = serve => panic!("provider stopped"),
             result = timeout(SETUP,fetch) => result.unwrap(),
+        }
+        let start = rx.try_recv().unwrap();
+        assert_eq!(start.setup_ms, 32);
+        assert!(!start.closed);
+        let end = rx.try_recv().unwrap();
+        assert_eq!(end.probed, probed);
+        assert_eq!(end.session, start.session);
+        assert!(end.closed);
+        assert!(end.quic_bytes >= data.len() as u64);
+        assert!(end.sent > start.sent && end.acks > 0);
+        if probed {
+            assert!(end.lost > 0);
         }
     }
 }
