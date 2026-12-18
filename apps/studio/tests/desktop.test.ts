@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, expect, test, vi } from 'vitest';
 import type { Installed, SearchHit } from '@tornad/ui';
+import capability from '../src-tauri/capabilities/default.json';
+import config from '../src-tauri/tauri.conf.json';
 import App from '../src/App.svelte';
 import { api } from '../src/lib/api';
 
@@ -260,4 +262,22 @@ test('a click on model metadata opens its own row and leaves Get independent', a
   await click('Get team/Sketch');
   expect(api.install).toHaveBeenCalledWith('tornad:' + first.id);
   expect(screen.queryByRole('button', { name: 'Back to Discover' })).toBeNull();
+});
+
+test('the main window allows dragging from the title and brand', async () => {
+  const { container } = render(App);
+  await button('Get team/Sketch');
+  const main = config.app.windows.find((window) => window.label === 'main')!;
+  expect(capability.windows).toContain(main.label);
+  expect(capability.permissions).toContain('core:window:allow-start-dragging');
+  for (const selector of ['main > header', 'header h1', 'aside .brand']) {
+    expect(
+      container.querySelector(selector)?.hasAttribute('data-tauri-drag-region'),
+    ).toBe(true);
+  }
+  expect(
+    container.querySelector(
+      'button[data-tauri-drag-region],input[data-tauri-drag-region]',
+    ),
+  ).toBeNull();
 });
