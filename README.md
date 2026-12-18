@@ -36,6 +36,8 @@ pause across restarts. Start at login is optional in the packaged app.
 **CLI** downloads seed automatically once verified, including models picked
 from interactive search. The worker runs in the background. Sharing uses upload
 bandwidth and direct peers may see your network address.
+[Browser seeding over WebRTC](docs/network-testing.md#browser-downloads-experimental)
+is available as an opt-in experiment.
 
 | What you want | Command |
 | --- | --- |

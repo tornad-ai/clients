@@ -66,7 +66,7 @@ impl Client {
                 selected.push(matches[0].clone());
             }
         }
-        let node = Node::restricted(&self.paths.node(), self.local_only).await?;
+        let node = Node::seeder(&self.paths.node(), self.local_only).await?;
         let service = async {
             let mut allowed = SharedSet::default();
             for entry in selected {

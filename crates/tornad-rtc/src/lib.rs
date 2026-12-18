@@ -1,0 +1,150 @@
+//! One unreliable, unordered data channel carries QUIC datagrams for exactly one peer.
+//! Keep control and content on separate endpoints so a failed ICE path cannot
+//! silently migrate a multi-gigabyte download to an iroh relay.
+
+mod sdp;
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
+    endpoint::{
+        presets,
+        transports::{CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit},
+    },
+};
+use iroh_base::CustomAddr;
+pub use sdp::description;
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
+use tokio::sync::mpsc;
+
+/// One SDP offer followed by one answer on an authenticated iroh stream.
+pub const SIGNAL_ALPN: &[u8] = b"/tornad/rtc/1";
+/// Maximum size of either description, including all ICE candidates.
+pub const MAX_SDP: usize = 16 * 1024;
+/// Upper bound for an incoming datagram before enqueuing it.
+pub const MAX_PACKET: usize = 16 * 1024;
+
+/// Endpoint with no IP or relay routes and bounded datagram queues.
+pub struct Link {
+    /// Connect or accept using the existing application protocol.
+    pub endpoint: Endpoint,
+    /// Incoming messages from the data channel.
+    pub inbound: mpsc::Sender<Vec<u8>>,
+    /// Outgoing messages for the data channel.
+    pub outbound: mpsc::Receiver<Vec<u8>>,
+}
+
+/// Address the provider by its authenticated endpoint key on this channel.
+pub fn provider(id: EndpointId) -> EndpointAddr {
+    EndpointAddr::from_parts(id, [TransportAddr::Custom(address(1))])
+}
+
+fn address(side: u8) -> CustomAddr {
+    CustomAddr::from_parts(0x746e64, &[side])
+}
+type Payload = Vec<u8>;
+#[derive(Clone, Debug)]
+struct Pipe {
+    side: u8,
+    local: n0_watcher::Watchable<Vec<CustomAddr>>,
+    outbound: mpsc::Sender<Payload>,
+    inbound: Arc<Mutex<mpsc::Receiver<Payload>>>,
+}
+/// Bind with the same identity used to authenticate signaling. Only the
+/// seeder accepts incoming connections.
+pub async fn bind(key: SecretKey, accept: Option<&[u8]>) -> io::Result<Link> {
+    let side = u8::from(accept.is_some());
+    let (tx, rx) = mpsc::channel(512);
+    let (out, wire) = mpsc::channel(512);
+    let p = Pipe {
+        side,
+        local: n0_watcher::Watchable::new(vec![address(side)]),
+        outbound: out,
+        inbound: Arc::new(Mutex::new(rx)),
+    };
+    let ep = Endpoint::builder(presets::Minimal).clear_relay_transports();
+    #[cfg(not(target_arch = "wasm32"))]
+    let ep = ep.clear_ip_transports();
+    let endpoint = ep
+        .secret_key(key)
+        .alpns(accept.into_iter().map(<[u8]>::to_vec).collect())
+        .add_custom_transport(Arc::new(p))
+        .bind()
+        .await
+        .map_err(io::Error::other)?;
+    Ok(Link {
+        endpoint,
+        inbound: tx,
+        outbound: wire,
+    })
+}
+impl CustomTransport for Pipe {
+    fn bind(&self) -> io::Result<Box<dyn CustomEndpoint>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+impl CustomEndpoint for Pipe {
+    fn watch_local_addrs(&self) -> n0_watcher::Direct<Vec<CustomAddr>> {
+        self.local.watch()
+    }
+    fn create_sender(&self) -> Arc<dyn CustomSender> {
+        Arc::new(self.clone())
+    }
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [noq_udp::RecvMeta],
+        infos: &mut [RecvInfo],
+    ) -> Poll<io::Result<usize>> {
+        let mut r = self.inbound.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        for i in 0..bufs.len() {
+            let frame = match r.poll_recv(cx) {
+                Poll::Ready(Some(frame)) => frame,
+                Poll::Pending if i == 0 => return Poll::Pending,
+                Poll::Ready(None) if i == 0 => {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+                _ => return Poll::Ready(Ok(i)),
+            };
+            let n = frame.len();
+            if n > bufs[i].len() || n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+            }
+            bufs[i][..n].copy_from_slice(&frame);
+            meta[i].len = n;
+            meta[i].stride = n;
+            infos[i] = RecvInfo::new(address(1 - self.side), Some(address(self.side)));
+        }
+        Poll::Ready(Ok(bufs.len()))
+    }
+}
+impl CustomSender for Pipe {
+    fn is_valid_send_addr(&self, addr: &CustomAddr) -> bool {
+        *addr == address(1 - self.side)
+    }
+    fn poll_send(
+        &self,
+        _cx: &mut Context<'_>,
+        dest: &CustomAddr,
+        _src: Option<&CustomAddr>,
+        tx: &Transmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.is_valid_send_addr(dest) {
+            return Poll::Ready(Err(io::ErrorKind::AddrNotAvailable.into()));
+        }
+        for data in tx
+            .contents
+            .chunks(tx.segment_size.unwrap_or(tx.contents.len()).max(1))
+        {
+            // Full queues model packet loss. QUIC handles congestion and retries.
+            if let Err(mpsc::error::TrySendError::Closed(_)) = self.outbound.try_send(data.to_vec())
+            {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}

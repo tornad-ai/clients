@@ -55,12 +55,18 @@ pub struct Node {
 impl Node {
     /// Open a stable identity and store. Local-only mode disables relays and public discovery.
     pub async fn open(root: &Path, local_only: bool) -> Result<Self, Error> {
-        Self::open_with_policy(root, local_only, None).await
+        Self::open_with_policy(root, local_only, None, false).await
     }
 
     /// Open with incoming transfers denied until the validated shared set is ready.
     pub async fn restricted(root: &Path, local_only: bool) -> Result<Self, Error> {
-        Self::open_with_policy(root, local_only, Some(Default::default())).await
+        Self::open_with_policy(root, local_only, Some(Default::default()), false).await
+    }
+
+    /// Open a restricted background seeder with optional browser negotiation.
+    pub async fn seeder(root: &Path, local_only: bool) -> Result<Self, Error> {
+        let browser = !local_only && std::env::var("TORNAD_WEBRTC").as_deref() == Ok("1");
+        Self::open_with_policy(root, local_only, Some(Default::default()), browser).await
     }
 
     /// Authorize exactly these verified hashes for the lifetime of this node.
@@ -75,6 +81,7 @@ impl Node {
         root: &Path,
         local_only: bool,
         sharing: Option<crate::sharing::Sharing>,
+        browser: bool,
     ) -> Result<Self, Error> {
         std::fs::create_dir_all(root)?;
         let key = identity::load_or_create(&root.join("node.key"))?;
@@ -102,9 +109,16 @@ impl Node {
             }
         };
         let protocol = BlobsProtocol::new(&store, sharing.as_ref().map(|s| s.intercept()));
-        let router = Router::builder(endpoint)
-            .accept(iroh_blobs::ALPN, protocol)
-            .spawn();
+        let mut router = Router::builder(endpoint.clone());
+        if browser && sharing.is_some() {
+            let stun = std::env::var("TORNAD_STUN_URL")
+                .ok()
+                .filter(|url| url.starts_with("stun:"));
+            let browser =
+                crate::browser::Browser::new(endpoint.secret_key().clone(), protocol.clone(), stun);
+            router = router.accept(tornad_rtc::SIGNAL_ALPN, browser);
+        }
+        let router = router.accept(iroh_blobs::ALPN, protocol).spawn();
         Ok(Self {
             sharing,
             router,

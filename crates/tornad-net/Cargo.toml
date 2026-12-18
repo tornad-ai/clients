@@ -13,6 +13,10 @@ workspace = true
 
 [dependencies]
 iroh.workspace = true
+tornad-rtc = { path = "../tornad-rtc", version = "0.1.1" }
+webrtc = "=0.21.4"
+async-trait = "0.1"
+bytes = "1"
 iroh-blobs.workspace = true
 bao-tree.workspace = true
 iroh-mainline-address-lookup.workspace = true
