@@ -42,7 +42,7 @@ pub fn provider(id: EndpointId) -> EndpointAddr {
 }
 
 fn address(side: u8) -> CustomAddr {
-    CustomAddr::from_parts(0x74_6e_64, &[side])
+    CustomAddr::from_parts(0x746e64, &[side])
 }
 type Payload = Vec<u8>;
 #[derive(Clone, Debug)]
