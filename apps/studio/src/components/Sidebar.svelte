@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { SourceView } from '@tornad/ui';
   import Icon, { type IconName } from './Icon.svelte';
-  import Glyph from './Glyph.svelte';
+  import { PublisherGlyph as Glyph } from '@tornad/ui';
   import Progress from './Progress.svelte';
   import { fraction, type Download } from '../lib/downloads';
   import type { View } from '../lib/catalog';
@@ -182,7 +182,7 @@
     gap: 4px;
     padding: 21px 8px 20px;
     color: var(--muted);
-    font-size: 17px;
+    font-size: 15px;
     letter-spacing: -0.04em;
   }
   .brand.mac {
@@ -194,9 +194,9 @@
   .brand strong {
     margin-left: 2px;
     color: var(--text);
-    letter-spacing: -0.055em;
-    font-weight: 750;
-    font-size: 20px;
+    letter-spacing: -0.065em;
+    font-weight: 760;
+    font-size: 22px;
   }
   .brand span {
     margin-top: 2px;
@@ -210,7 +210,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    min-height: 33px;
+    min-height: 37px;
     color: var(--secondary);
     font-weight: 500;
     min-width: 0;
@@ -218,7 +218,7 @@
   .item {
     width: 100%;
     padding: 0 10px;
-    border-radius: 5px;
+    border-radius: var(--tn-radius-control);
     margin-bottom: 1px;
   }
   .item :global(svg) {
@@ -257,7 +257,7 @@
     overflow: auto;
   }
   .catalogs .item {
-    min-height: 30px;
+    min-height: 34px;
     font-size: 12.5px;
   }
   .source {

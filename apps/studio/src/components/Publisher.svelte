@@ -231,7 +231,7 @@
     margin-left: auto;
   }
   .close:hover {
-    color: #99f2db;
+    color: var(--accent);
   }
   .block {
     display: grid;

@@ -164,11 +164,15 @@ test('quick find can open settings from the keyboard', async () => {
   render(App);
   await button('Get team/Sketch');
   await fireEvent.keyDown(window, { ctrlKey: true, key: 'k' });
-  const field = await screen.findByRole('combobox');
+  const field = await screen.findByRole('combobox', {
+    name: 'Search models and commands',
+  });
   await fireEvent.input(field, { target: { value: 'settings' } });
   await fireEvent.keyDown(field, { key: 'Enter' });
   expect(await screen.findByRole('heading', { name: 'Settings' })).toBeTruthy();
-  expect(screen.queryByRole('combobox')).toBeNull();
+  expect(
+    screen.queryByRole('combobox', { name: 'Search models and commands' }),
+  ).toBeNull();
 });
 test('a pasted immutable ID finds the exact release and publishing is reachable from sources', async () => {
   render(App);
@@ -225,7 +229,9 @@ test('closing quick find with a double click does not activate Get behind it', a
   const get = await button('Get team/Sketch');
   await fireEvent.keyDown(window, { metaKey: true, key: 'k' });
   await fireEvent.click(await button('Close search'), { detail: 1 });
-  expect(screen.queryByRole('combobox')).toBeNull();
+  expect(
+    screen.queryByRole('combobox', { name: 'Search models and commands' }),
+  ).toBeNull();
 
   // The second click in the same gesture now lands on the exposed row.
   await fireEvent.click(get, { detail: 2 });
@@ -280,4 +286,25 @@ test('the main window allows dragging from the title and brand', async () => {
       'button[data-tauri-drag-region],input[data-tauri-drag-region]',
     ),
   ).toBeNull();
+});
+
+test('discovery opens the newest source entry without installing it', async () => {
+  const newest = hit('second', second.id, 'team/Coast');
+  newest.entry.published = 2;
+  vi.mocked(api.search).mockResolvedValue([first, newest]);
+  render(App);
+  await click('View model');
+  expect(await button('Back to Discover')).toBeTruthy();
+  expect(
+    screen.getByText('team · second', { selector: '.byline' }),
+  ).toBeTruthy();
+  expect(api.install).not.toHaveBeenCalled();
+  await click('Back to Discover');
+  await fireEvent.input(screen.getByLabelText('Search models'), {
+    target: { value: 'missing' },
+  });
+  expect(screen.queryByRole('button', { name: 'View model' })).toBeNull();
+  expect(screen.getByText('No matching models')).toBeTruthy();
+  await click('Clear filters');
+  await button('View model');
 });

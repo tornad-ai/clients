@@ -1,64 +1,36 @@
+@import '@tornad/ui/tokens.css';
 @import '@fontsource-variable/inter';
 @import '@fontsource-variable/jetbrains-mono';
 :root {
-  color-scheme: dark;
-  --bg: #10191e;
-  --sidebar: #142129;
-  --surface: #142129;
-  --raised: #1c2d36;
-  --stripe: #17252e;
-  --hover: #20333e;
-  --selected: #173a40;
-  --border: #2d414b;
-  --divider: #233640;
-  --border-strong: #3b5361;
-  --text: #eef5fb;
-  --secondary: #c9d6e2;
-  --muted: #a4b8c5;
-  --faint: #899fb3;
-  --accent: #6bdac9;
-  --ink: #04221f;
-  --success: #5de7bb;
-  --warning: #ffcd87;
-  --danger: #ff9a97;
-  --scrim: rgb(0 0 0 / 40%);
-  --shadow: 0 12px 32px rgb(0 0 0 / 27%);
-  --board: linear-gradient(#243943, #1c2e37);
-  --font:
-    'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --mono: 'JetBrains Mono Variable', ui-monospace, Menlo, monospace;
-  --track: var(--border-strong);
+  --bg: var(--tn-page);
+  --sidebar: var(--tn-sidebar);
+  --surface: var(--tn-surface);
+  --raised: var(--tn-sidebar);
+  --stripe: color-mix(in srgb, var(--sidebar) 48%, var(--surface));
+  --hover: var(--tn-selected);
+  --selected: var(--tn-selected);
+  --border: var(--tn-border);
+  --divider: var(--tn-divider);
+  --border-strong: var(--tn-control-border);
+  --text: var(--tn-text);
+  --secondary: var(--tn-secondary);
+  --muted: var(--tn-muted);
+  --faint: var(--tn-faint);
+  --accent: var(--tn-link);
+  --ink: var(--tn-on-brand);
+  --success: var(--tn-success);
+  --warning: var(--tn-warning);
+  --danger: var(--tn-danger);
+  --scrim: rgb(7 29 34 / 30%);
+  --shadow: var(--tn-shadow-md);
+  --font: var(--tn-font);
+  --mono: var(--tn-mono);
+  --track: color-mix(in srgb, var(--muted) 55%, var(--surface));
   --chip: var(--raised);
-  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-soft: var(--tn-selected);
   --danger-border: color-mix(in srgb, var(--danger) 45%, transparent);
-  --gutter: clamp(14px, 1.8vw, 24px);
-  --row: 41px;
-}
-:root[data-theme='light'] {
-  color-scheme: light;
-  --bg: #f7f8f8;
-  --sidebar: #eef1f2;
-  --surface: #fff;
-  --stripe: #f7f9fa;
-  --raised: #fff;
-  --hover: #e6edef;
-  --selected: #d9eeeb;
-  --border: #d6dddf;
-  --divider: #e3e8ea;
-  --border-strong: #bfcacc;
-  --text: #17272e;
-  --secondary: #32474e;
-  --muted: #53656d;
-  --faint: #607078;
-  --accent: #076966;
-  --ink: white;
-  --success: #00684f;
-  --warning: #895205;
-  --danger: #ae2130;
-  --chip: #eef1f2;
-  --scrim: rgb(20 30 40 / 25%);
-  --shadow: 0 12px 32px rgb(16 42 52 / 13%);
-  --board: linear-gradient(#253e47, #1c323a);
+  --gutter: clamp(18px, 2.4vw, 36px);
+  --row: 58px;
 }
 * {
   box-sizing: border-box;
@@ -70,7 +42,7 @@ body {
   overflow: hidden;
   background: var(--bg);
   color: var(--text);
-  font: 13px/1.45 var(--font);
+  font: 450 13.5px/1.45 var(--font);
   -webkit-font-smoothing: antialiased;
   -webkit-user-select: none;
   user-select: none;
@@ -123,10 +95,10 @@ button.control,
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 30px;
+  min-height: 34px;
   padding: 0 10px;
   border: 1px solid var(--border-strong);
-  border-radius: 5px;
+  border-radius: var(--tn-radius-control);
   color: var(--secondary);
   background: var(--surface);
   font-size: 12px;
@@ -138,8 +110,8 @@ button.control:hover:enabled {
   border-color: var(--accent);
 }
 button.control.primary {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--tn-brand);
+  border-color: var(--tn-brand);
   color: var(--ink);
 }
 button.control.primary:hover:enabled {
@@ -160,7 +132,7 @@ button.control.danger:hover:enabled {
   height: 30px;
   width: 30px;
   flex: none;
-  border-radius: 5px;
+  border-radius: var(--tn-radius-control);
   font-size: 17px;
   color: var(--muted);
 }
@@ -194,23 +166,23 @@ button.control.danger:hover:enabled {
 }
 .page {
   padding: 0 var(--gutter) 24px;
-  max-width: 1220px;
+  max-width: calc(var(--tn-canvas) + var(--gutter) * 2);
   margin: auto;
 }
 .panel {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--tn-radius-panel);
   overflow: hidden;
 }
 .panel-title {
   display: flex;
   align-items: center;
   gap: 9px;
-  min-height: 33px;
+  min-height: 42px;
   padding: 0 14px;
-  background: var(--board);
-  color: #e8f0f3;
+  background: var(--raised);
+  color: var(--text);
   font-size: 12px;
   font-weight: 600;
 }
@@ -218,7 +190,7 @@ button.control.danger:hover:enabled {
   font-size: 11.5px;
   font-weight: 450;
   margin-left: auto;
-  color: #d0dde0;
+  color: var(--muted);
 }
 .empty {
   padding: clamp(36px, 10vh, 88px) 20px;

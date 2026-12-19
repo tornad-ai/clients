@@ -1,6 +1,6 @@
 <script lang="ts">
   import { formatBytes, modelSize, type Installed } from '@tornad/ui';
-  import Glyph from './Glyph.svelte';
+  import { PublisherGlyph as Glyph } from '@tornad/ui';
   import Icon from './Icon.svelte';
   let {
     installed,
@@ -43,7 +43,7 @@
         {#each installed as model (model.id)}
           <li>
             <button class="open" onclick={() => onopen(model.id)}
-              ><Glyph name={model.manifest.name} size={20} />
+              ><Glyph name={model.manifest.name} size={34} />
               <span class="name"
                 ><strong>{model.manifest.name}</strong><small title={model.path}
                   >Version {model.manifest.version} · {model.manifest.files

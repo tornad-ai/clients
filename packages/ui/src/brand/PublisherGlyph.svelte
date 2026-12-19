@@ -37,7 +37,8 @@
   aria-hidden="true"
   width={size}
   height={size}
-  viewBox="0 0 32 32"
+  viewBox="-6 -6 44 44"
+  style:color={palette[id % palette.length]}
   fill={palette[id % palette.length]}
 >
   {#each Array(n).keys() as i (i)}
@@ -53,8 +54,10 @@
   svg {
     display: block;
     flex: none;
+    border-radius: 27%;
+    background: color-mix(in srgb, currentColor 11%, white);
   }
   :global([data-theme='dark']) svg {
-    filter: brightness(1.4) saturate(0.87);
+    filter: brightness(0.9);
   }
 </style>
