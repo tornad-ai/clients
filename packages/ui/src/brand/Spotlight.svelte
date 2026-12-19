@@ -122,6 +122,7 @@
   p {
     display: -webkit-box;
     -webkit-line-clamp: 2;
+    line-clamp: 2;
     -webkit-box-orient: vertical;
     color: var(--sub);
     font: 450 14.5px/1.45 var(--tn-font);

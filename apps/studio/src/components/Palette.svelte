@@ -1,7 +1,7 @@
 <script lang="ts">
   // ⌘K / Ctrl+K: search every model and run a few app commands from the keyboard.
   import { modelName, type SearchHit } from '@tornad/ui';
-  import Glyph from './Glyph.svelte';
+  import { PublisherGlyph as Glyph } from '@tornad/ui';
   import Icon from './Icon.svelte';
 
   import { matchCommands, matchModels, type Command } from '../lib/palette';
@@ -82,6 +82,7 @@
         oninput={() => (index = 0)}
         placeholder="Search models and commands"
         role="combobox"
+        aria-label="Search models and commands"
         aria-expanded="true"
         aria-controls="palette-results"
         aria-activedescendant={items.length ? `palette-${index}` : undefined}

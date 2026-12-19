@@ -1,7 +1,7 @@
 <script lang="ts">
   import { formatBytes } from '@tornad/ui';
   import { total, received, type Download } from '../lib/downloads';
-  import Glyph from './Glyph.svelte';
+  import { PublisherGlyph as Glyph } from '@tornad/ui';
   import Transfer from './Transfer.svelte';
   import Icon from './Icon.svelte';
   let {
@@ -29,7 +29,7 @@
         {#each downloads as d (d.id)}
           <li>
             <div>
-              <Glyph name={d.name} size={19} /><strong>{d.name}</strong><span
+              <Glyph name={d.name} size={32} /><strong>{d.name}</strong><span
                 >{formatBytes(received(d))} / {formatBytes(total(d))}</span
               >
             </div>

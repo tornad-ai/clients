@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { SearchHit } from '@tornad/ui';
+  import { Spotlight, modelName, type SearchHit } from '@tornad/ui';
   import {
     browse,
     defaultOrder,
@@ -15,6 +15,7 @@
   import Icon from './Icon.svelte';
   let {
     models,
+    scoped,
     query = $bindable(''),
     category = $bindable('all'),
     installed,
@@ -27,6 +28,7 @@
     ondiscard,
   }: {
     models: SearchHit[];
+    scoped: boolean;
     query: string;
     category: Category;
     installed: Set<string>;
@@ -38,6 +40,16 @@
     onresume: (d: Download) => void;
     ondiscard: (d: Download) => void;
   } = $props();
+  const newest = $derived(
+    models.reduce<SearchHit | undefined>(
+      (best, model) =>
+        !best || model.entry.published > best.entry.published ? model : best,
+      undefined,
+    ),
+  );
+  const pick = $derived(
+    !scoped && !query.trim() && category === 'all' ? newest : undefined,
+  );
   const tally = $derived(counts(models));
   const index = $derived(indexCatalog(models));
   const transfers = $derived(new Map(downloads.map((d) => [d.id, d])));
@@ -92,25 +104,33 @@
   </th>
 {/snippet}
 <div class="board">
-  <div class="filters" role="group" aria-label="Task">
-    {#each categories.filter((c) => tally[c.id] > 0 || c.id === category) as c (c.id)}
-      <button aria-pressed={category === c.id} onclick={() => (category = c.id)}
-        >{c.id === 'all' ? 'All' : c.label}</button
-      >
-    {/each}
-    <span class="result" aria-live="polite"
-      >{rows.length} {rows.length === 1 ? 'model' : 'models'}</span
-    >
-  </div>
-  <div class="panel scroll" bind:this={scroller}>
+  <div class="scroll" bind:this={scroller}>
+    {#if pick}
+      {@const featured = pick}
+      {@const manifest = featured.entry.manifest}
+      <Spotlight
+        label="Discover a model"
+        title={modelName(manifest.name).model}
+        description={modelName(manifest.name).namespace.slice(0, -1) +
+          ' · ' +
+          featured.source}
+        onopen={() => onopen(featured)}
+      />
+    {/if}
+    <div class="filters">
+      <h2>{query.trim() ? 'Search results' : 'Models'}</h2>
+      <select aria-label="Model type" bind:value={category}>
+        {#each categories.filter((c) => tally[c.id] > 0 || c.id === category) as c (c.id)}
+          <option value={c.id}>{c.id === 'all' ? 'All types' : c.label}</option>
+        {/each}
+      </select>
+    </div>
     {#if rows.length}
       <table aria-label="Models">
         <thead>
           <tr>
             {@render heading('Model', 'name')}
-            <th scope="col" class="task">Task</th>
-            <th scope="col" class="format">Format</th>
-            {#if seeders !== null}{@render heading('Seeders', 'seeders')}{/if}
+            {#if seeders !== null}{@render heading('Sharing', 'seeders')}{/if}
             {@render heading('Size', 'size')}
             <th scope="col" class="actions" aria-label="Actions"></th>
           </tr>
@@ -153,7 +173,7 @@
     flex-direction: column;
     max-height: 100%;
     margin: auto;
-    max-width: 1260px;
+    max-width: calc(var(--tn-canvas) + var(--gutter) * 2);
     padding: 0 var(--gutter) var(--gutter);
   }
   .scroll {
@@ -162,30 +182,24 @@
   .filters {
     display: flex;
     align-items: center;
-    gap: 3px;
-    margin: 0 0 11px;
+    justify-content: space-between;
+    margin: 18px 0 6px;
   }
-  .filters button {
-    font-size: 12px;
-    padding: 5px 11px;
-    font-weight: 510;
-    color: var(--muted);
-    border-radius: 5px;
+  .filters:first-child {
+    margin-top: 0;
   }
-  .filters button:hover:enabled {
-    background: var(--hover);
-    color: var(--text);
+  h2 {
+    font-size: 18px;
+    letter-spacing: -0.034em;
+    font-weight: 675;
   }
-  .filters button[aria-pressed='true'] {
-    background: var(--selected);
-    color: var(--accent);
-    font-weight: 635;
-  }
-  .result {
-    margin-left: auto;
-    color: var(--muted);
-    font-size: 12px;
-    font-variant-numeric: tabular-nums;
+  select {
+    font: 500 12.5px var(--font);
+    color: var(--secondary);
+    border: 1px solid var(--border);
+    background: var(--bg);
+    border-radius: var(--tn-radius-control);
+    padding: 6px 10px;
   }
   .scroll {
     overflow: auto;
@@ -201,23 +215,18 @@
     position: sticky;
     top: 0;
     z-index: 2;
-    background: var(--board);
-    color: #e8f0f3;
+    background: var(--surface);
+    color: var(--muted);
   }
   th {
-    height: 33px;
+    height: 32px;
+    border-bottom: 1px solid var(--divider);
     padding: 0 10px;
     font-size: 11.5px;
     font-weight: 570;
   }
   th:first-child {
-    padding-left: 14px;
-  }
-  .format {
-    width: 16%;
-  }
-  .task {
-    width: 92px;
+    padding-left: 2px;
   }
   .actions {
     width: 98px;
@@ -232,7 +241,7 @@
   }
   th button:hover,
   th span {
-    color: #99f2db;
+    color: var(--accent);
   }
   th span {
     margin-left: 5px;
@@ -242,10 +251,5 @@
     padding: 10px;
     border-top: 1px solid var(--border);
     color: var(--accent);
-  }
-  @media (max-width: 960px) {
-    .format {
-      display: none;
-    }
   }
 </style>

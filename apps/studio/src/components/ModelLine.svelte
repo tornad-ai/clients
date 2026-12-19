@@ -7,7 +7,7 @@
   } from '@tornad/ui';
   import { taskOf } from '../lib/catalog';
   import type { Download } from '../lib/downloads';
-  import Glyph from './Glyph.svelte';
+  import { PublisherGlyph as Glyph } from '@tornad/ui';
   import Icon from './Icon.svelte';
   import Transfer from './Transfer.svelte';
   let {
@@ -35,9 +35,8 @@
   } = $props();
   const manifest = $derived(model.entry.manifest);
   const name = $derived(modelName(manifest.name));
-  const meta = $derived(model.entry.metadata);
+
   const task = $derived(taskOf(model));
-  const format = $derived(meta?.formats.join(', ') || '—');
 
   // Route clicks on the actual cells. A stretched button can cover the
   // entire WebView when WebKit ignores a positioned table row.
@@ -56,26 +55,24 @@
       title={manifest.name + ' · ' + model.source}
       onclick={() => onopen(model)}
     >
-      <Glyph name={manifest.name} size={18} /><span class="full"
-        ><span class="namespace">{name.namespace}</span>{name.model}</span
-      >
+      <Glyph name={manifest.name} size={36} />
+      <span class="full">
+        <strong>{name.model}</strong>
+        <small
+          >{name.namespace.slice(0, -1)} · {task === 'text-generation'
+            ? 'Text'
+            : task === 'vision-language'
+              ? 'Vision'
+              : taskLabel(task)} · {model.source}</small
+        >
+      </span>
     </button>
   </td>
-  <td
-    ><span class="task"
-      ><Icon name={task} size="14" />{task === 'text-generation'
-        ? 'Text'
-        : task === 'vision-language'
-          ? 'Vision'
-          : taskLabel(task)}</span
-    ></td
-  >
   {#if !download}
-    <td class="format" title={format}>{format}</td>
     {#if seeders !== null}<td class="numeric" class:available={seeders > 0}
-        >{seeders}</td
+        ><span title="People sharing this model">{seeders}</span></td
       >{/if}
-    <td class="numeric">{formatBytes(bytes)}</td>
+    <td class="numeric"><span>{formatBytes(bytes)}</span></td>
     <td class="actions">
       {#if installed}
         <button
@@ -89,12 +86,13 @@
           class="get"
           aria-label={'Get ' + manifest.name}
           title={'Download ' + manifest.name}
-          onclick={() => oninstall(model)}>Get</button
+          onclick={() => oninstall(model)}
+          ><Icon name="download" size="17" /></button
         >
       {/if}
     </td>
   {:else}
-    <td class="progress" colspan={seeders === null ? 3 : 4}
+    <td class="progress" colspan={seeders === null ? 2 : 3}
       ><Transfer compact {download} {onstop} {onresume} {ondiscard} /></td
     >
   {/if}
@@ -104,9 +102,7 @@
   td:not(.actions, .progress) {
     cursor: pointer;
   }
-  tr:nth-child(even) {
-    background: var(--stripe);
-  }
+
   tr:hover,
   tr:focus-within {
     background: var(--selected);
@@ -124,7 +120,7 @@
     border-top: 1px solid var(--divider);
   }
   td:first-child {
-    padding-left: 13px;
+    padding-left: 2px;
   }
   .identity {
     display: flex;
@@ -146,21 +142,29 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .namespace {
-    font-weight: 425;
-    color: var(--muted);
-    margin-right: 2px;
+  small,
+  strong {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  .task,
+  strong {
+    font-size: 14.5px;
+    font-weight: 630;
+    letter-spacing: -0.02em;
+  }
+  small {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 450;
+    margin-top: 2px;
+  }
   .get,
   .done {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 6px;
-    vertical-align: middle;
-  }
-  .task :global(svg) {
-    color: var(--faint);
   }
   .numeric {
     text-align: right;
@@ -173,28 +177,22 @@
   }
   .actions {
     text-align: right;
-    padding-right: 13px;
+    padding-right: 2px;
   }
   .progress {
     padding: 6px 12px;
     white-space: normal;
   }
   .get {
-    padding: 5px 16px;
-    background: var(--accent-soft);
-    border-radius: 5px;
-    font-weight: 600;
-    color: var(--accent);
-    line-height: 1.3;
+    width: 36px;
+    height: 34px;
+    border-radius: var(--tn-radius-control);
+    border: 1px solid var(--border);
+    color: var(--secondary);
+    background: var(--surface);
   }
   .get:hover {
-    background: var(--accent);
-
-    color: var(--ink);
-  }
-  @media (max-width: 960px) {
-    .format {
-      display: none;
-    }
+    color: var(--accent);
+    background: var(--selected);
   }
 </style>

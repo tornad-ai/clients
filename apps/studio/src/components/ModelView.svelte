@@ -6,7 +6,7 @@
     taskLabel,
     type SearchHit,
   } from '@tornad/ui';
-  import Glyph from './Glyph.svelte';
+  import { PublisherGlyph as Glyph } from '@tornad/ui';
   import Icon from './Icon.svelte';
   import Seeders from './Seeders.svelte';
   import Transfer from './Transfer.svelte';
@@ -63,9 +63,10 @@
 
 <section class="page">
   <header>
-    <Glyph name={manifest.name} size={34} />
+    <Glyph name={manifest.name} size={48} />
     <div class="title">
-      <h1 class="selectable"><span>{name.namespace}</span>{name.model}</h1>
+      <h1 class="selectable">{name.model}</h1>
+      <div class="byline">{name.namespace.slice(0, -1)} · {model.source}</div>
       <div class="tags">
         <span>{taskLabel(meta?.task)}</span>
         {#if seeders !== null}<Seeders count={seeders} />{/if}
@@ -97,7 +98,7 @@
       {/if}
     {:else if !download}
       <button class="control primary" onclick={() => oninstall(model)}
-        ><Icon name="download" size="15" /> Get · {formatBytes(
+        ><Icon name="download" size="15" /> Download · {formatBytes(
           modelSize(manifest),
         )}</button
       >
@@ -157,15 +158,15 @@
     min-width: 0;
   }
   h1 {
-    font-size: 19px;
+    font-size: 24px;
     font-weight: 650;
     letter-spacing: -0.03em;
     line-height: 1.28;
   }
-  h1 span {
+  .byline {
     color: var(--muted);
     font-weight: 420;
-    margin-right: 3px;
+    margin-top: 3px;
   }
   .tags {
     flex-wrap: wrap;

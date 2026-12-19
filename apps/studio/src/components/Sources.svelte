@@ -3,7 +3,7 @@
   import Publisher from './Publisher.svelte';
   import { api, type Invitation } from '../lib/api';
   import Icon from './Icon.svelte';
-  import Glyph from './Glyph.svelte';
+  import { PublisherGlyph as Glyph } from '@tornad/ui';
   import logo from '../tornad.svg';
   let {
     invitation,

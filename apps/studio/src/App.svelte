@@ -79,9 +79,6 @@
   );
   const title = $derived(scope ?? titles[view.kind]);
   const active = $derived(downloads.find((d) => d.state === 'active'));
-  const shortcut = navigator.platform.toLowerCase().includes('mac')
-    ? '⌘'
-    : 'Ctrl';
   function changeDensity() {
     compact = !compact;
     saveDensity(compact);
@@ -412,7 +409,7 @@
             ><Icon name="search" size="16" />
             <input
               aria-label="Search models"
-              placeholder="Search models"
+              placeholder="Search models or creators"
               bind:this={field}
               bind:value={query}
               onkeydown={(e) => {
@@ -425,7 +422,7 @@
                   query = '';
                   field?.focus();
                 }}><Icon name="close" size="14" /></button
-              >{:else}<kbd>{shortcut} F</kbd>{/if}
+              >{/if}
           </label>
         {/if}
         <button
@@ -507,6 +504,7 @@
             </div>
           {:else}
             <Board
+              scoped={!!scope}
               models={visible}
               bind:query
               bind:category={view.category}
@@ -605,7 +603,7 @@
     height: 100vh;
   }
   .comfortable {
-    --row: 52px;
+    --row: var(--tn-row);
   }
   main {
     display: flex;
@@ -626,7 +624,7 @@
     flex: none;
   }
   h1 {
-    font-size: 19px;
+    font-size: 22px;
     letter-spacing: -0.04em;
     font-weight: 675;
     white-space: nowrap;
@@ -644,11 +642,11 @@
   }
   .search {
     width: clamp(226px, 31vw, 400px);
-    height: 32px;
+    height: 38px;
     gap: 7px;
     padding: 0 9px;
-    border-radius: 6px;
-    background: var(--surface);
+    border-radius: 11px;
+    background: var(--sidebar);
     border: 1px solid var(--border-strong);
     color: var(--muted);
     margin-right: 5px;
@@ -671,10 +669,6 @@
   }
   .search button {
     display: flex;
-  }
-  kbd {
-    font-size: 11px;
-    color: var(--faint);
   }
   .content:not([hidden]) {
     animation: fade-in 165ms ease-out;
