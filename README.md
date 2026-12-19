@@ -293,3 +293,7 @@ exact path. Up to four files transfer concurrently. Cache and installed weights
 share hard links on the same volume; treat weights as immutable and copy them
 before editing. See [storage and events](docs/architecture.md) and the
 [1 GiB disk comparison](docs/disk-usage-review.md).
+
+## Design system
+
+See the [Coast brand kit](packages/ui/src/brand/README.md) for shared assets, visual rules and component behavior.

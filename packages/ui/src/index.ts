@@ -20,3 +20,6 @@ export {
   modelSize,
   modelName,
 } from './lib/presentation';
+
+export { default as Spotlight } from './brand/Spotlight.svelte';
+export { default as PublisherGlyph } from './brand/PublisherGlyph.svelte';
