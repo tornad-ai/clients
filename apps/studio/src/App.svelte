@@ -16,7 +16,13 @@
   import Sidebar from './components/Sidebar.svelte';
   import Sources from './components/Sources.svelte';
   import Icon from './components/Icon.svelte';
-  import { api, type Invitation, type Status } from './lib/api';
+  import {
+    api,
+    type Invitation,
+    type Link,
+    type StudioSource,
+    type Status,
+  } from './lib/api';
   import { type View } from './lib/catalog';
   import {
     activate,
@@ -42,8 +48,20 @@
   let view = $state<View>({ kind: 'catalog', category: 'all' });
   let models = $state.raw<SearchHit[]>([]);
   let opened = $state<SearchHit | null>(null);
+  let linked = $state<{ id: string; error?: string } | null>(null);
+  let linkRevision = 0;
+  function leaveRelease() {
+    ++linkRevision;
+    linked = null;
+    opened = null;
+  }
   let installed = $state<Installed[]>([]);
-  let sources = $state<SourceView[]>([]);
+  let sources = $state<StudioSource[]>([]);
+  const officialModel = $derived(
+    opened &&
+      (linked?.id === opened.id ||
+        sources.some((s) => s.official && s.name === opened?.source)),
+  );
   let downloads = $state<Download[]>(loadStopped(localStorage));
   let status = $state<Status>({
     sharing: false,
@@ -185,13 +203,19 @@
       ? resume(downloads, model.id, Date.now())
       : activate([
           ...downloads,
-          queued(model.id, model.entry.manifest, Date.now()),
+          {
+            ...queued(model.id, model.entry.manifest, Date.now()),
+            official: linked?.id === model.id,
+          },
         ]);
     await download(model.id, model.entry.manifest.name);
   }
   async function download(id: string, name: string) {
     try {
-      await api.install(`tornad:${id}`);
+      const ref = `tornad:${id}`;
+      if (downloads.find((d) => d.id === id)?.official)
+        await api.install(ref, true);
+      else await api.install(ref);
       downloads = activate(downloads.filter((d) => d.id !== id));
       say(`${name} is ready`);
     } catch (e) {
@@ -209,6 +233,10 @@
   }
   function resumeDownload(d: Download) {
     downloads = resume(downloads, d.id, Date.now());
+    if (linked?.id === d.id)
+      downloads = downloads.map((item) =>
+        item.id === d.id ? { ...item, official: true } : item,
+      );
     download(d.id, d.name);
   }
   async function discard(d: Download) {
@@ -258,9 +286,10 @@
   function go(next: View) {
     query = '';
     view = { ...next };
-    opened = null;
+    leaveRelease();
   }
   function open(model: SearchHit) {
+    leaveRelease();
     opened = model;
     palette = false;
   }
@@ -329,11 +358,11 @@
     } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
       e.preventDefault();
       palette = false;
-      opened = null;
+      leaveRelease();
       if (view.kind !== 'catalog') discover();
       void tick().then(() => field?.select());
-    } else if (e.key === 'Escape' && opened && !palette) {
-      opened = null;
+    } else if (e.key === 'Escape' && (opened || linked) && !palette) {
+      leaveRelease();
     }
   }
 
@@ -344,12 +373,38 @@
     palette = false;
     go({ kind: 'sources' });
   }
+  async function openRelease(id: string) {
+    if (linked?.id === id && !linked.error) return;
+    leaveRelease();
+    const current = linkRevision;
+    palette = false;
+    linked = { id };
+    try {
+      const model = await api.release(id);
+      if (linkRevision !== current) return;
+      if (model.id !== id) throw new Error('This is a different version.');
+      await refresh();
+      if (current === linkRevision) opened = model;
+    } catch (error) {
+      if (linkRevision === current) linked = { id, error: String(error) };
+    }
+  }
+  function follow(link: Link) {
+    if (link.kind === 'source') reviewInvitation(link.value);
+    else void openRelease(link.value);
+  }
   onMount(() => {
-    api.invitation(null).then((initial) => {
-      if (initial && !invitation) reviewInvitation(initial);
-    }, fail);
+    // Listen first so a running-app event wins over a late startup response.
+    const start = linkRevision;
+    const listen = api.onLink(follow);
+    listen
+      .then(() => api.initialLink())
+      .then((initial) => {
+        if (initial && linkRevision === start) follow(initial);
+      })
+      .catch(fail);
     const stops = [
-      api.onInvite(reviewInvitation),
+      listen,
       api.onEvent((event) => {
         downloads = apply(downloads, event, Date.now());
         if (event.type === 'warning') say(event.message);
@@ -367,6 +422,7 @@
     count();
     const counting = setInterval(count, 60_000);
     return () => {
+      ++linkRevision;
       clearInterval(counting);
       clearTimeout(toastTimer);
       stops.forEach((stop) => stop.then((f) => f()));
@@ -390,8 +446,8 @@
   />
   <main>
     <header data-tauri-drag-region>
-      {#if opened}
-        <button class="back control" onclick={() => (opened = null)}
+      {#if opened || linked}
+        <button class="back control" onclick={leaveRelease}
           ><Icon name="back" size="16" />Back to {title}</button
         >
       {:else}
@@ -404,7 +460,15 @@
           >{/if}
       {/if}
       <div class="tools" data-tauri-drag-region>
-        {#if view.kind === 'catalog' && !opened}
+        {#if officialModel && opened}
+          {@const id = opened.id}
+          <button
+            class="control"
+            onclick={() => api.discussion(id).catch(fail)}
+            title="Open discussion on Tornad">Discussion ↗</button
+          >
+        {/if}
+        {#if view.kind === 'catalog' && !opened && !linked}
           <label class="search"
             ><Icon name="search" size="16" />
             <input
@@ -458,6 +522,13 @@
     {/if}
     {#if opened}
       <div class="content">
+        {#if linked && !installedIds.has(opened.id) && !downloads.some((d) => d.id === opened?.id)}
+          <div class="sharing-note">
+            All files will be saved to Library. {status.sharing
+              ? 'Sharing starts after verification. You can turn it off in Library.'
+              : 'Sharing is paused.'}
+          </div>
+        {/if}
         {#key opened.id}
           <ModelView
             model={opened}
@@ -473,9 +544,30 @@
           />
         {/key}
       </div>
+    {:else if linked}
+      {@const id = linked.id}
+      <div class="content">
+        <div class="panel empty">
+          {#if linked.error}
+            <h2>Can’t open this release</h2>
+            <p role="alert">{linked.error}</p>
+            <div>
+              <button class="control primary" onclick={() => openRelease(id)}
+                >Try again</button
+              >
+              <button class="control" onclick={() => go({ kind: 'sources' })}
+                >Sources</button
+              >
+            </div>
+          {:else}
+            <div class="spinning"><Icon name="refresh" /></div>
+            <p role="status">Finding this version in the Tornad catalog…</p>
+          {/if}
+        </div>
+      </div>
     {/if}
     {#key view.kind}
-      <div class="content" hidden={!!opened}>
+      <div class="content" hidden={!!opened || !!linked}>
         {#if view.kind === 'catalog'}
           {#if loading || (scope && scoped?.name !== scope)}
             <div class="empty" role="status">Reading catalogs…</div>
@@ -685,6 +777,14 @@
     to {
       transform: rotate(360deg);
     }
+  }
+  .sharing-note {
+    background: var(--tn-sidebar);
+    color: var(--tn-secondary);
+    padding: 10px 14px;
+    margin: 0 var(--gutter) 8px;
+    font-size: 13px;
+    border-radius: var(--tn-radius-control);
   }
   .banner {
     margin: 0 var(--gutter) 10px;

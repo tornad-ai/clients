@@ -21,9 +21,24 @@ pub async fn info(daemon: State<'_, Daemon>, model: String) -> Answer<ModelDetai
 pub async fn list_installed(daemon: State<'_, Daemon>) -> Answer<Vec<Installed>> {
     daemon.ask(Request::Installed).await
 }
+#[derive(serde::Serialize)]
+pub struct StudioSource {
+    #[serde(flatten)]
+    source: SourceView,
+    official: bool,
+}
+
 #[tauri::command]
-pub async fn sources(daemon: State<'_, Daemon>) -> Answer<Vec<SourceView>> {
-    daemon.ask(Request::Sources).await
+pub async fn sources(daemon: State<'_, Daemon>) -> Answer<Vec<StudioSource>> {
+    Ok(daemon
+        .ask(Request::Sources)
+        .await?
+        .into_iter()
+        .map(|source| StudioSource {
+            official: crate::links::is_official(&source),
+            source,
+        })
+        .collect())
 }
 /// Live seeders per version, from the indexers of the enabled sources, or none when no
 /// source counts them. Fetched here, not in the daemon, so a slow indexer never holds up
@@ -49,8 +64,14 @@ pub async fn status(daemon: State<'_, Daemon>) -> Answer<Status> {
     daemon.ask(Request::Status).await
 }
 #[tauri::command]
-pub async fn install(daemon: State<'_, Daemon>, model: String) -> Answer<Installed> {
-    daemon.ask(|r| Request::Install(model, r)).await
+pub async fn install(
+    daemon: State<'_, Daemon>,
+    model: String,
+    official: Option<bool>,
+) -> Answer<Installed> {
+    daemon
+        .ask(|r| Request::Install(model, official.unwrap_or(false), r))
+        .await
 }
 #[tauri::command]
 pub async fn remove(daemon: State<'_, Daemon>, model: String) -> Answer<Removed> {

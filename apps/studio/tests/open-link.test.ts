@@ -4,14 +4,17 @@ import App from '../src/App.svelte';
 import { api } from '../src/lib/api';
 vi.mock('../src/lib/api', () => ({
   api: {
-    invitation: async () => ({
-      name: 'studio',
-      key: 'ab'.repeat(32),
-      url: '',
-      uri: '',
-      preview: null,
+    initialLink: async () => ({
+      kind: 'source',
+      value: {
+        name: 'studio',
+        key: 'ab'.repeat(32),
+        url: '',
+        uri: '',
+        preview: null,
+      },
     }),
-    onInvite: async () => () => {},
+    onLink: async () => () => {},
     onEvent: async () => () => {},
     onStatus: async () => () => {},
     onVerification: async () => () => {},

@@ -2,10 +2,9 @@
 use crate::daemon::{Daemon, Request};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
-use tauri_plugin_deep_link::DeepLinkExt;
 use tornad_client::{Client, Error, Invitation, Published};
 
-const SITE: &str = "https://beta.tornad.ai";
+pub const SITE: &str = "https://beta.tornad.ai";
 #[derive(Serialize)]
 pub struct Repository {
     invitation: Invitation,
@@ -76,20 +75,8 @@ pub async fn send(client: &Client, name: &str, id: &str) -> Result<Published, Er
 }
 
 #[tauri::command]
-pub fn open_invitation(app: AppHandle, link: Option<String>) -> Result<Option<Invitation>, String> {
-    let Some(link) = link else {
-        let urls = app
-            .deep_link()
-            .get_current()
-            .map_err(|e| e.to_string())?
-            .unwrap_or_default();
-        return Ok(urls
-            .into_iter()
-            .find_map(|url| tornad_client::parse_invite(url.as_str()).ok()));
-    };
-    tornad_client::parse_invite(&link)
-        .map(Some)
-        .map_err(|e| e.to_string())
+pub fn open_invitation(link: String) -> Result<Invitation, String> {
+    tornad_client::parse_invite(&link).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

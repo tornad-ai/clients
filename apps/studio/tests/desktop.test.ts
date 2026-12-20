@@ -8,8 +8,8 @@ import { api } from '../src/lib/api';
 
 vi.mock('../src/lib/api', () => ({
   api: {
-    invitation: async () => null,
-    onInvite: async () => () => {},
+    initialLink: async () => null,
+    onLink: async () => () => {},
     onEvent: async () => () => {},
     onStatus: async () => () => {},
     onVerification: async () => () => {},
