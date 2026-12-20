@@ -8,8 +8,8 @@ import { api } from '../src/lib/api';
 
 vi.mock('../src/lib/api', () => ({
   api: {
-    invitation: async () => null,
-    onInvite: async () => () => {},
+    initialLink: async () => null,
+    onLink: async () => () => {},
     onEvent: async () => () => {},
     onStatus: async () => () => {},
     onVerification: async () => () => {},
@@ -91,6 +91,20 @@ test('scoped Get pins the selected version even when the name is shadowed', asyn
   await waitFor(() => expect(api.search).toHaveBeenCalledWith('', 'second'));
   await click('Get team/Sketch');
   expect(api.install).toHaveBeenCalledWith('tornad:' + second.id);
+});
+
+test('model details hide legacy mirror boilerplate without editing the signed manifest', async () => {
+  const model = hit('first', first.id);
+  const manifest = model.entry.manifest;
+  const text = 'Mirror of team/Sketch from Example';
+  manifest.description = text;
+  manifest.upstream = { repo: manifest.name, revision: manifest.version };
+  vi.mocked(api.search).mockResolvedValue([model]);
+  render(App);
+  await click('Open team/Sketch');
+  expect(await screen.findByText('sample.json')).toBeTruthy();
+  expect(screen.queryByText(text)).toBeNull();
+  expect(manifest.description).toBe(text);
 });
 
 test('a late source lookup cannot replace the next catalog', async () => {

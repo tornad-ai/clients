@@ -6,6 +6,7 @@ import type { Event, Manifest } from '@tornad/ui';
 export type Download = {
   id: string;
   name: string;
+  official?: boolean;
   files: { path: string; size: number }[];
   received: Record<string, number>;
   state: 'queued' | 'active' | 'stopping' | 'stopped';

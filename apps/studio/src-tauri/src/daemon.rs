@@ -4,6 +4,7 @@
 //! Reads (search, lists) are answered while sharing or a download runs. A download, a sync or
 //! a removal opens the store, so sharing pauses during it. Configuration changes wait for the
 //! running download, then apply. Cancel stops a running download or drops a queued one.
+use crate::links::official;
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
@@ -37,12 +38,13 @@ pub enum Request {
     Submit(String, String, Reply<tornad_client::Published>),
     Search(String, Option<String>, Reply<Vec<SearchHit>>),
     Info(String, Reply<ModelDetail>),
+    Release(tornad_client::ContentId, Reply<ModelDetail>),
     Installed(Reply<Vec<Installed>>),
     Sources(Reply<Vec<SourceView>>),
     SeederUrls(Reply<Vec<String>>),
     Status(Reply<Status>),
     Remove(String, Reply<Removed>),
-    Install(String, Reply<Installed>),
+    Install(String, bool, Reply<Installed>),
     Cancel(String, Reply<()>),
     Sync(Reply<()>),
     AddSource(String, String, Reply<()>),
@@ -137,6 +139,7 @@ pub fn start(app: AppHandle) -> std::io::Result<Daemon> {
 }
 
 struct State {
+    last_link_sync: std::cell::Cell<Option<Instant>>,
     app: AppHandle,
     status: Arc<Mutex<Status>>,
 }
@@ -188,6 +191,7 @@ impl State {
 
 async fn run(app: AppHandle, mut rx: mpsc::Receiver<Request>) {
     let state = State {
+        last_link_sync: std::cell::Cell::new(None),
         app,
         status: Arc::new(Mutex::new(Status::default())),
     };
@@ -354,6 +358,26 @@ async fn busy<T>(
     }
 }
 
+const MISSING_RELEASE: &str =
+    "This version is missing from the signed catalog. New releases can take a few minutes.";
+
+// Check the cooldown before interrupting the seeder for a network operation.
+fn may_refresh(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
+}
+
+fn cached_release(
+    client: &Client,
+    id: tornad_client::ContentId,
+) -> Result<Option<ModelDetail>, String> {
+    let alias = official(client.sources())?;
+    match client.info(&id.share_id(), Some(&alias)) {
+        Ok(detail) => Ok(Some(detail)),
+        Err(tornad_client::Error::Domain(_)) => Ok(None),
+        Err(_) => Err("Cannot read the Tornad catalog. Try updating it.".into()),
+    }
+}
+
 /// Answer a read at once, or hand the request back.
 fn read(client: &Client, state: &State, request: Request) -> Option<Request> {
     match request {
@@ -365,6 +389,17 @@ fn read(client: &Client, state: &State, request: Request) -> Option<Request> {
             answer(reply, client.search(&query, source.as_deref()))
         }
         Request::Info(model, reply) => answer(reply, client.info(&model, None)),
+        Request::Release(id, reply) => match cached_release(client, id) {
+            Ok(None) if state.status().local_only => {
+                drop(reply.send(Err("This version is unavailable offline.".into())))
+            }
+            Ok(None) if may_refresh(state.last_link_sync.get(), Instant::now()) => {
+                return Some(Request::Release(id, reply));
+            }
+            Ok(None) => drop(reply.send(Err(MISSING_RELEASE.into()))),
+            Ok(Some(detail)) => drop(reply.send(Ok(detail))),
+            Err(e) => drop(reply.send(Err(e))),
+        },
         Request::Installed(reply) => answer(reply, client.list()),
         Request::Sources(reply) => answer(reply, client.source_views()),
         Request::SeederUrls(reply) => answer(reply, client.seeder_urls()),
@@ -386,12 +421,40 @@ async fn write(
         None => return true,
     };
     match request {
-        Request::Install(model, reply) => {
+        Request::Release(id, reply) => {
+            let work = async {
+                let alias = official(client.sources())?;
+                state.last_link_sync.set(Some(Instant::now()));
+                client
+                    .sync(Some(&alias), state.emitter())
+                    .await
+                    .map_err(|_| "Could not update the Tornad catalog. Check your connection.")?;
+                cached_release(client, id)?.ok_or_else(|| MISSING_RELEASE.to_string())
+            };
+            match busy(client, state, work, None, None, rx, queue).await {
+                Busy::Done(result) => drop(reply.send(result)),
+                Busy::Closed => return false,
+                Busy::Interrupted => {}
+            }
+        }
+        Request::Install(model, pinned, reply) => {
+            let source = if pinned {
+                match official(client.sources()) {
+                    Ok(alias) => Some(alias),
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return true;
+                    }
+                }
+            } else {
+                None
+            };
             let (fire, fired) = oneshot::channel::<()>();
             let until = async {
                 let _ = fired.await;
             };
-            let work = client.get_until(&model, None, &[], None, until, state.emitter());
+            let work =
+                client.get_until(&model, source.as_deref(), &[], None, until, state.emitter());
             match busy(client, state, work, None, Some((&model, fire)), rx, queue).await {
                 Busy::Done(result) => answer(reply, result),
                 Busy::Interrupted => {}
@@ -484,7 +547,7 @@ fn drop_queued(queue: &mut VecDeque<Request>, model: &str) {
     let mut kept = VecDeque::with_capacity(queue.len());
     for request in queue.drain(..) {
         match request {
-            Request::Install(queued, reply) if queued == model => {
+            Request::Install(queued, _, reply) if queued == model => {
                 let _ = reply.send(Err(tornad_client::Error::Cancelled.to_string()));
             }
             other => kept.push_back(other),
@@ -504,13 +567,13 @@ fn refuse(request: Request, reason: &str) {
         Request::Connect(r) => drop(r.send(Err(reason))),
         Request::Submit(_, _, r) => drop(r.send(Err(reason))),
         Request::Search(_, _, r) => drop(r.send(Err(reason))),
-        Request::Info(_, r) => drop(r.send(Err(reason))),
+        Request::Info(_, r) | Request::Release(_, r) => drop(r.send(Err(reason))),
         Request::Installed(r) => drop(r.send(Err(reason))),
         Request::Remove(_, r) => drop(r.send(Err(reason))),
         Request::Sources(r) => drop(r.send(Err(reason))),
         Request::SeederUrls(r) => drop(r.send(Err(reason))),
         Request::Status(r) => drop(r.send(Err(reason))),
-        Request::Install(_, r) => drop(r.send(Err(reason))),
+        Request::Install(_, _, r) => drop(r.send(Err(reason))),
         Request::Sync(r)
         | Request::Cancel(_, r)
         | Request::AddSource(_, _, r)
@@ -524,6 +587,14 @@ fn refuse(request: Request, reason: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_link_refreshes_are_bounded() {
+        let now = Instant::now();
+        assert!(may_refresh(None, now));
+        assert!(!may_refresh(Some(now), now + Duration::from_secs(29)));
+        assert!(may_refresh(Some(now), now + Duration::from_secs(30)));
+    }
+
     #[test]
     fn progress_passes_ten_times_a_second_per_file_and_endings_always_pass() {
         let mut throttle = Throttle::default();

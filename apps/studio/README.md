@@ -40,6 +40,20 @@ The app icons come from the site favicon:
 then keep only the desktop sizes listed in `tauri.conf.json`.
 
 
+## Opening a release
+
+**Open in Studio** on a model page or forum release opens `tornad://model/<id>`.
+The ID is exactly 64 lowercase hexadecimal characters. The link carries no
+publisher, provider, file path or other options. Only a source with the built-in
+public key can resolve it, even if you renamed that source. Studio checks the
+local signed catalog first. A miss can refresh that source once per 30 seconds
+unless you disabled it or started in local-only mode.
+
+Review the files, total size and sharing status, then select **Download**.
+An existing installation opens its details. **Discussion** returns to the
+version on the site. New approvals can take a few minutes to appear. A link
+never trusts a source or starts a model transfer on its own.
+
 ## Exploring the app
 
 - **Discover** combines enabled sources by priority. Select an individual catalog

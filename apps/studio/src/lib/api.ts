@@ -31,11 +31,16 @@ export type Repository = {
   account: string | null;
   releases: { id: string; name: string; version: string }[];
 };
+export type StudioSource = SourceView & { official: boolean };
+export type Link =
+  { kind: 'model'; value: string } | { kind: 'source'; value: Invitation };
 export const api = {
-  invitation: (link: string | null) =>
-    invoke<Invitation | null>('open_invitation', { link }),
-  onInvite: (handle: (i: Invitation) => void) =>
-    listen<Invitation>('tornad://invitation', (e) => handle(e.payload)),
+  invitation: (link: string) => invoke<Invitation>('open_invitation', { link }),
+  initialLink: () => invoke<Link | null>('initial_link'),
+  onLink: (handle: (link: Link) => void) =>
+    listen<Link>('tornad://link', (e) => handle(e.payload)),
+  release: (id: string) => invoke<ModelDetail>('release', { id }),
+  discussion: (id: string) => invoke<void>('open_discussion', { id }),
   onVerification: (handle: (code: string) => void) =>
     listen<string>('tornad://verification', (e) => handle(e.payload)),
   repository: (name: string) => invoke<Repository>('repository', { name }),
@@ -49,9 +54,10 @@ export const api = {
   openFolder: (id: string) => invoke<void>('open_folder', { id }),
   info: (model: string) => invoke<ModelDetail>('info', { model }),
   installed: () => invoke<Installed[]>('list_installed'),
-  sources: () => invoke<SourceView[]>('sources'),
+  sources: () => invoke<StudioSource[]>('sources'),
   status: () => invoke<Status>('status'),
-  install: (model: string) => invoke<Installed>('install', { model }),
+  install: (model: string, official = false) =>
+    invoke<Installed>('install', { model, official }),
   remove: (model: string) => invoke<Removed>('remove', { model }),
   cancel: (model: string) => invoke<void>('cancel', { model }),
   /** Live seeders per version id, or null when no source counts them. */

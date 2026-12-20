@@ -4,6 +4,7 @@ use tauri::Manager;
 
 mod commands;
 mod daemon;
+mod links;
 mod publishing;
 mod tray;
 use tauri::Emitter;
@@ -35,9 +36,10 @@ fn main() {
             let handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
-                    if let Ok(invitation) = tornad_client::parse_invite(url.as_str()) {
+                    if let Some(link) = links::parse(url.as_str()) {
                         tray::show_main_window(&handle);
-                        let _ = handle.emit("tornad://invitation", invitation);
+                        let _ = handle.emit("tornad://link", link);
+                        break;
                     }
                 }
             });
@@ -49,6 +51,9 @@ fn main() {
         })
         .on_window_event(tray::on_window_event)
         .invoke_handler(tauri::generate_handler![
+            links::initial_link,
+            links::release,
+            links::open_discussion,
             publishing::open_invitation,
             publishing::publish_source,
             publishing::repository,
