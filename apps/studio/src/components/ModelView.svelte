@@ -41,6 +41,10 @@
   let confirming = $state(false);
   let copyLabel = $state('Copy ID');
   const manifest = $derived(model.entry.manifest);
+  const placeholder = $derived(
+    manifest.upstream?.repo === manifest.name &&
+      manifest.description.startsWith(`Mirror of ${manifest.name} from `),
+  );
   let fileLimit = $state(100);
   const facts = $derived([
     ['Size', formatBytes(modelSize(model.entry.manifest))],
@@ -105,7 +109,7 @@
     {/if}
   </header>
   {#if download}<Transfer {download} {onstop} {onresume} {ondiscard} />{/if}
-  {#if manifest.description}<p class="selectable">
+  {#if manifest.description && !placeholder}<p class="selectable">
       {manifest.description}
     </p>{/if}
   <dl class="panel">
