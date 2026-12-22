@@ -264,7 +264,7 @@ uses the mainline DHT. Use offline packet import to avoid public networking enti
 
 `CLI → client → {catalog, net} → core`. Core contains pure parsing, hashing,
 signature validation, ranking, source precedence and version resolution. Libraries
-emit typed progress and never print. Transport uses iroh 1.4.1 / iroh-blobs 0.103.1;
+emit typed progress and never print. Transport uses iroh 1.7.0 / iroh-blobs 0.103.1;
 source discovery uses pkarr 8.1.0. SQLite includes bundled FTS5.
 
 ```sh
