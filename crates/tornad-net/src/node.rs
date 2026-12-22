@@ -1,7 +1,9 @@
 use crate::{Error, identity, network};
 use futures_lite::StreamExt;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, address_lookup::memory::MemoryLookup, endpoint::presets,
+    Endpoint, EndpointAddr, EndpointId,
+    address_lookup::memory::MemoryLookup,
+    endpoint::{QuicTransportConfig, presets},
     protocol::Router,
 };
 use iroh_blobs::{
@@ -29,6 +31,12 @@ use tornad_core::ContentId;
 const PATIENCE: Duration = Duration::from_secs(120);
 /// Silence that abandons one attempt; QUIC itself timed out a dead peer after 30 s.
 const STALL: Duration = Duration::from_secs(30);
+
+/// What a provider may send of one file before this node acknowledges it. The 1.25 MB default
+/// capped a file 100 ms away at 9 MB/s on a clean link, this one at 13. It stays under 2,048
+/// packets: past that, noq 1.7 closes a connection whose stream has too many gaps, as a loss
+/// burst can leave (n0-computer/noq#891).
+const FILE_WINDOW: u32 = 2 * 1024 * 1024;
 
 fn browser_enabled(local_only: bool, setting: Option<&std::ffi::OsStr>) -> bool {
     !local_only && setting.is_none_or(|value| value == "1")
@@ -117,8 +125,12 @@ impl Node {
             Endpoint::builder(presets::N0)
                 .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder())
         };
+        let transport = QuicTransportConfig::builder()
+            .stream_receive_window(FILE_WINDOW.into())
+            .build();
         let endpoint = builder
             .secret_key(key)
+            .transport_config(transport)
             .address_lookup(addresses.clone())
             .bind()
             .await
