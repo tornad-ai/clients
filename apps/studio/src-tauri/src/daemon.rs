@@ -65,13 +65,48 @@ pub struct Status {
     pub serving: Option<String>,
     /// Why the client cannot run, such as the home being used by the CLI.
     pub error: Option<String>,
+    /// What the last sharing run left out, or why it stopped by itself.
+    pub problems: Vec<String>,
 }
 
-/// Status after a client event. Pure, so the mapping is tested without a window.
-pub fn status_after(status: &Status, event: &Event) -> Status {
+/// Whether a seeder event says what this run leaves out. The seeder says so before it serves.
+/// Later warnings, such as a missed report, are about the network.
+fn leaves_out(status: &Status, event: &Event) -> bool {
+    status.serving.is_none() && matches!(event, Event::Warning { .. })
+}
+
+/// Status once sharing stopped by itself: the reason first, then what this run left out.
+fn status_stopped(status: &Status, reason: String, left_out: Vec<String>) -> Status {
+    let known = match status.serving {
+        Some(_) => status.problems.clone(),
+        None => left_out,
+    };
+    Status {
+        sharing: false,
+        serving: None,
+        problems: std::iter::once(reason).chain(known).collect(),
+        ..status.clone()
+    }
+}
+
+/// Status after a change that may repair what was left out. The next run lists what remains.
+/// When sharing stopped, no run follows, so the reason stays. It comes first.
+fn status_changed(status: &Status) -> Status {
+    let mut next = status.clone();
+    next.problems.truncate(if next.sharing { 0 } else { 1 });
+    next
+}
+
+/// Status after a seeder event. Pure, so the mapping is tested without a window. `left_out`
+/// holds what this run leaves out until the list is complete.
+pub fn status_after(status: &Status, left_out: &mut Vec<String>, event: &Event) -> Status {
     let mut next = status.clone();
     match event {
-        Event::Serving { id, .. } => next.serving = Some(id.clone()),
+        Event::Serving { id, .. } => {
+            next.serving = Some(id.clone());
+            next.problems = std::mem::take(left_out);
+        }
+        Event::Warning { message } if leaves_out(status, event) => left_out.push(message.clone()),
         Event::Warning { .. }
         | Event::Started { .. }
         | Event::Progress { .. }
@@ -142,6 +177,8 @@ struct State {
     last_link_sync: std::cell::Cell<Option<Instant>>,
     app: AppHandle,
     status: Arc<Mutex<Status>>,
+    /// What the current sharing run leaves out, until it serves.
+    left_out: std::cell::RefCell<Vec<String>>,
 }
 impl State {
     fn status(&self) -> Status {
@@ -162,29 +199,26 @@ impl State {
         crate::tray::show_status(&self.app, &next);
         let _ = self.app.emit(STATUS, &next);
     }
-    /// Client event callback: forward to the window and fold into the status.
+    /// Client event callback: forward to the window.
     fn emitter(&self) -> impl FnMut(Event) + use<> {
         let app = self.app.clone();
-        let status = self.status.clone();
         let mut throttle = Throttle::default();
         move |event| {
-            if !throttle.pass(&event, Instant::now()) {
-                return;
+            if throttle.pass(&event, Instant::now()) {
+                let _ = app.emit(EVENT, &event);
             }
-            let _ = app.emit(EVENT, &event);
-            let next = match status.lock() {
-                Ok(mut s) => {
-                    let next = status_after(&s, &event);
-                    if next == *s {
-                        return;
-                    }
-                    *s = next.clone();
-                    next
-                }
-                Err(_) => return,
-            };
-            crate::tray::show_status(&app, &next);
-            let _ = app.emit(STATUS, &next);
+        }
+    }
+    /// Seeder event callback: fold into the status and forward the rest. What a run leaves out
+    /// stays in the status. As a notice, it would come back each time sharing resumes.
+    fn seeder_emitter(&self) -> impl FnMut(Event) {
+        let mut forward = self.emitter();
+        self.left_out.take();
+        move |event| {
+            self.update(|s| status_after(s, &mut self.left_out.borrow_mut(), &event));
+            if !leaves_out(&self.status(), &event) {
+                forward(event);
+            }
         }
     }
 }
@@ -192,6 +226,7 @@ impl State {
 async fn run(app: AppHandle, mut rx: mpsc::Receiver<Request>) {
     let state = State {
         last_link_sync: std::cell::Cell::new(None),
+        left_out: std::cell::RefCell::default(),
         app,
         status: Arc::new(Mutex::new(Status::default())),
     };
@@ -215,7 +250,7 @@ async fn run(app: AppHandle, mut rx: mpsc::Receiver<Request>) {
             None => {
                 let sharing = state.status().sharing;
                 let (stop, stopped) = oneshot::channel::<()>();
-                let emit = state.emitter();
+                let emit = state.seeder_emitter();
                 let shared: &Client = open_client;
                 let seeding = async move {
                     if sharing {
@@ -247,12 +282,9 @@ async fn run(app: AppHandle, mut rx: mpsc::Receiver<Request>) {
                 {
                     Busy::Closed => return,
                     Busy::Done(Err(e)) => {
-                        let message = format!("sharing stopped: {e}");
-                        state.update(|s| Status {
-                            sharing: false,
-                            serving: None,
-                            ..s.clone()
-                        });
+                        let message = format!("Sharing stopped: {e}");
+                        let left_out = state.left_out.take();
+                        state.update(|s| status_stopped(s, message.clone(), left_out));
                         let _ = state.app.emit(EVENT, &Event::Warning { message });
                     }
                     Busy::Done(Ok(())) | Busy::Interrupted => {}
@@ -484,7 +516,7 @@ async fn write(
         Request::Submit(alias, id, reply) => {
             answer(reply, crate::publishing::send(client, &alias, &id).await);
         }
-        Request::Remove(model, reply) => answer(reply, client.remove(&model).await),
+        Request::Remove(model, reply) => changed(state, reply, client.remove(&model).await),
         Request::Cancel(model, reply) => {
             drop_queued(queue, &model);
             let _ = reply.send(Ok(()));
@@ -492,7 +524,7 @@ async fn write(
         Request::Sync(reply) => {
             let work = client.sync(None, state.emitter());
             match busy(client, state, work, None, None, rx, queue).await {
-                Busy::Done(result) => answer(reply, result),
+                Busy::Done(result) => changed(state, reply, result),
                 Busy::Interrupted => {}
                 Busy::Closed => return false,
             }
@@ -513,12 +545,14 @@ async fn write(
             answer(reply, result);
         }
         Request::EnableSource(name, enabled, reply) => {
-            answer(reply, client.enable_source(&name, enabled));
+            changed(state, reply, client.enable_source(&name, enabled));
         }
         Request::PrioritizeSource(name, priority, reply) => {
             answer(reply, client.prioritize_source(&name, priority));
         }
-        Request::SetModelSharing(id, on, reply) => answer(reply, client.set_model_sharing(id, on)),
+        Request::SetModelSharing(id, on, reply) => {
+            changed(state, reply, client.set_model_sharing(id, on));
+        }
         Request::SetSharing(on, reply) => set_sharing(client, state, on, reply),
         Request::Search(..)
         | Request::Status(..)
@@ -536,6 +570,7 @@ fn set_sharing(client: &Client, state: &State, on: bool, reply: Reply<()>) {
     if !on || saved.is_ok() {
         state.update(|s| Status {
             sharing: on,
+            problems: Vec::new(),
             ..s.clone()
         });
     }
@@ -554,6 +589,15 @@ fn drop_queued(queue: &mut VecDeque<Request>, model: &str) {
         }
     }
     *queue = kept;
+}
+
+/// Answer a request that may have repaired what sharing left out. A download can come before
+/// the next run, and would keep the repaired model on the list until it ends.
+fn changed<T>(state: &State, reply: Reply<T>, result: Result<T, tornad_client::Error>) {
+    if result.is_ok() {
+        state.update(status_changed);
+    }
+    answer(reply, result);
 }
 
 fn answer<T>(reply: Reply<T>, result: Result<T, tornad_client::Error>) {
@@ -615,26 +659,66 @@ mod tests {
         assert!(throttle.pass(&progress("a", 1), start + Duration::from_millis(999)));
     }
     #[test]
-    fn serving_sets_the_endpoint_and_other_events_keep_the_status() {
+    fn a_seeding_run_reports_its_endpoint_and_what_it_left_out() {
+        let warning = |message: &str| Event::Warning {
+            message: message.into(),
+        };
+        let serving = Event::Serving {
+            id: "abc".into(),
+            address: "{}".into(),
+        };
+        let mut left_out = Vec::new();
         let idle = Status {
             sharing: true,
+            problems: vec!["from the previous run".into()],
             ..Status::default()
         };
-        let serving = status_after(
-            &idle,
-            &Event::Serving {
-                id: "abc".into(),
-                address: "{}".into(),
-            },
-        );
-        assert_eq!(serving.serving.as_deref(), Some("abc"));
-        let after = status_after(
-            &serving,
-            &Event::Progress {
+        // The previous list stays up while the files are checked again.
+        let damaged = warning("team/A is damaged");
+        let checking = status_after(&idle, &mut left_out, &damaged);
+        assert_eq!(checking, idle);
+        assert!(leaves_out(&checking, &damaged));
+        let online = status_after(&checking, &mut left_out, &serving);
+        assert_eq!(online.serving.as_deref(), Some("abc"));
+        assert_eq!(online.problems, ["team/A is damaged"]);
+        // These still reach the window as notices.
+        for event in [
+            warning("the indexer did not answer"),
+            Event::Progress {
                 name: "model.safetensors".into(),
                 bytes: 10,
             },
-        );
-        assert_eq!(after, serving);
+        ] {
+            assert_eq!(status_after(&online, &mut left_out, &event), online);
+            assert!(!leaves_out(&online, &event));
+        }
+        // Once repaired, the next run clears the list.
+        let next = status_after(&idle, &mut left_out, &serving);
+        assert!(next.problems.is_empty());
+    }
+    #[test]
+    fn a_repair_clears_the_list_but_not_the_reason_of_a_stop() {
+        let list = |texts: &[&str]| texts.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let online = Status {
+            sharing: true,
+            serving: Some("abc".into()),
+            problems: list(&["A is damaged"]),
+            ..Status::default()
+        };
+        assert!(status_changed(&online).problems.is_empty());
+
+        let stopped = status_stopped(&online, "disk full".into(), Vec::new());
+        assert_eq!(stopped.problems, ["disk full", "A is damaged"]);
+        assert!(!stopped.sharing && stopped.serving.is_none());
+        // No run follows. Removing the damaged model must not hide why sharing is off.
+        assert_eq!(status_changed(&stopped).problems, ["disk full"]);
+
+        // It can also stop before it serves. The old list is then out of date.
+        let checking = Status {
+            serving: None,
+            ..online
+        };
+        let stopped = status_stopped(&checking, "disk full".into(), list(&["B is damaged"]));
+        assert_eq!(stopped.problems, ["disk full", "B is damaged"]);
     }
 }

@@ -16,6 +16,8 @@ export type Status = {
   local_only: boolean;
   serving: string | null;
   error: string | null;
+  /** What the last sharing run left out, or why it stopped by itself. */
+  problems: string[];
 };
 
 export type Invitation = {

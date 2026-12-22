@@ -97,6 +97,11 @@ fn toggle_sharing(app: &AppHandle) {
 fn labels(status: &Status) -> (&'static str, &'static str) {
     let text = match status {
         Status { error: Some(_), .. } => "Library unavailable",
+        Status {
+            sharing: false,
+            problems,
+            ..
+        } if !problems.is_empty() => "Sharing stopped",
         Status { sharing: false, .. } => "Sharing paused",
         Status {
             serving: Some(_),
@@ -159,6 +164,8 @@ mod tests {
     fn tray_distinguishes_preparation_from_serving() {
         let mut status = Status::default();
         assert_eq!(labels(&status), ("Sharing paused", "Resume sharing"));
+        status.problems = vec!["Sharing stopped: disk full".into()];
+        assert_eq!(labels(&status), ("Sharing stopped", "Resume sharing"));
         status.sharing = true;
         assert_eq!(labels(&status), ("Preparing to share…", "Pause sharing"));
         status.serving = Some("test".into());

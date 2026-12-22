@@ -22,6 +22,7 @@ import {
 } from '../src/lib/catalog';
 import { matchModels } from '../src/lib/palette';
 import { moved } from '../src/lib/sources';
+import { sharingLabel } from '../src/lib/sharing';
 
 const manifest = (name: string): Manifest => ({
   v: 1,
@@ -226,5 +227,33 @@ describe('catalog board', () => {
       ),
     ).toEqual([small.id, large.id]);
     expect(names(index)).toEqual([large.id, small.id]);
+  });
+});
+
+describe('sharing label', () => {
+  const on = {
+    sharing: true,
+    serving: 'key',
+    error: null,
+    local_only: false,
+    problems: [],
+  };
+  it('tells a pause from a stop', () => {
+    const off = { ...on, sharing: false, serving: null };
+    expect(sharingLabel(off, false)).toBe('Paused');
+    const stopped = { ...off, problems: ['Sharing stopped: disk full'] };
+    expect(sharingLabel(stopped, false)).toBe('Stopped');
+  });
+  it('keeps sharing visible when a model was left out', () => {
+    const partial = { ...on, problems: ['Not shared: team/A is damaged'] };
+    expect(sharingLabel(partial, true)).toBe('Sharing');
+  });
+  it('explains the wait before sharing', () => {
+    const starting = { ...on, serving: null };
+    expect(sharingLabel(starting, true)).toBe('Waiting');
+    expect(sharingLabel(starting, false)).toBe('Connecting…');
+    expect(sharingLabel({ ...starting, error: 'locked' }, false)).toBe(
+      'Unavailable',
+    );
   });
 });

@@ -18,7 +18,12 @@ vi.mock('../src/lib/api', () => ({
     onEvent: async () => () => {},
     onStatus: async () => () => {},
     onVerification: async () => () => {},
-    status: async () => ({ sharing: false, serving: null, error: null }),
+    status: async () => ({
+      sharing: false,
+      serving: null,
+      error: null,
+      problems: [],
+    }),
     search: async () => [],
     installed: async () => [],
     sources: async () => [],
