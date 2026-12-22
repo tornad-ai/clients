@@ -17,7 +17,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -25,10 +25,18 @@ use std::{
 use tokio::io::AsyncReadExt;
 use tornad_core::ContentId;
 
-/// Time without new verified bytes, across attempts, before fetch gives up.
-const PATIENCE: Duration = Duration::from_secs(120);
-/// Silence that abandons one attempt; QUIC itself timed out a dead peer after 30 s.
-const STALL: Duration = Duration::from_secs(30);
+/// Time without new verified bytes that a fetch tolerates.
+#[derive(Clone, Copy)]
+struct Patience {
+    /// Abandons one attempt; QUIC itself timed out a dead peer after 30 s.
+    stall: Duration,
+    /// Across attempts, before fetch gives up.
+    total: Duration,
+}
+const PATIENCE: Patience = Patience {
+    stall: Duration::from_secs(30),
+    total: Duration::from_secs(120),
+};
 
 fn browser_enabled(local_only: bool, setting: Option<&std::ffi::OsStr>) -> bool {
     !local_only && setting.is_none_or(|value| value == "1")
@@ -40,6 +48,13 @@ fn stun_url(setting: Option<String>) -> Option<String> {
         Some(url) if url.starts_with("stun:") => Some(url),
         _ => None,
     }
+}
+
+/// The given order, with the providers that let this node down last, oldest failure first.
+fn by_reliability(providers: &[EndpointId], failed: &[EndpointId]) -> Vec<EndpointId> {
+    let mut ordered = providers.to_vec();
+    ordered.sort_by_key(|id| failed.iter().position(|f| f == id).map_or(0, |i| i + 1));
+    ordered
 }
 
 /// Highest verified byte count of a fetch, and when it last grew.
@@ -63,6 +78,8 @@ pub struct Node {
     addresses: MemoryLookup,
     exports: PathBuf,
     pub(crate) sharing: Option<crate::sharing::Sharing>,
+    /// Providers that failed or went silent, latest last. Files after the first avoid them.
+    failed: Mutex<Vec<EndpointId>>,
 }
 impl Node {
     /// Open a stable identity and store. Local-only mode disables relays and public discovery.
@@ -149,6 +166,7 @@ impl Node {
             store,
             addresses,
             exports: std::path::absolute(root.join("exports"))?,
+            failed: Mutex::default(),
         })
     }
     /// Ed25519 signature by this node's key; its public key is the endpoint id.
@@ -253,13 +271,22 @@ impl Node {
     ) -> Result<(), Error> {
         self.fetch_within(id, from, limit, emit, PATIENCE).await
     }
+    fn failures(&self) -> MutexGuard<'_, Vec<EndpointId>> {
+        self.failed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Try this provider after the others from now on. It is never excluded.
+    fn demote(&self, provider: EndpointId) {
+        let mut failed = self.failures();
+        failed.retain(|id| *id != provider);
+        failed.push(provider);
+    }
     async fn fetch_within(
         &self,
         id: ContentId,
         from: &[String],
         limit: u64,
         mut emit: impl FnMut(Transfer),
-        patience: Duration,
+        patience: Patience,
     ) -> Result<(), Error> {
         let hash = Hash::from_bytes(id.bytes());
         if let BlobStatus::Complete { size } =
@@ -297,7 +324,8 @@ impl Node {
             .await
             .map_err(network)?;
         // A network change can leave the connection stalled or dead; a fresh attempt resumes
-        // from the verified bytes already stored. Give up once nothing new arrives for a while.
+        // from the verified bytes already stored, with another provider first if there is one.
+        // Give up once nothing new arrives for a while.
         let mut seen = Seen {
             bytes: 0,
             at: Instant::now(),
@@ -305,8 +333,9 @@ impl Node {
         let mut pause = Duration::from_secs(1);
         loop {
             let before = seen.bytes;
+            let ordered = by_reliability(&providers, &self.failures());
             let Err(e) = self
-                .attempt(hash, &providers, limit, &mut seen, &mut emit)
+                .attempt(hash, ordered, limit, &mut seen, &mut emit, patience.stall)
                 .await?
             else {
                 return Ok(());
@@ -314,7 +343,7 @@ impl Node {
             if seen.bytes > before {
                 pause = Duration::from_secs(1);
             }
-            if seen.at.elapsed() >= patience {
+            if seen.at.elapsed() >= patience.total {
                 return Err(e);
             }
             tracing::warn!(%id, error = %e, "download interrupted; retrying");
@@ -327,10 +356,11 @@ impl Node {
     async fn attempt(
         &self,
         hash: Hash,
-        providers: &[EndpointId],
+        providers: Vec<EndpointId>,
         limit: u64,
         seen: &mut Seen,
         emit: &mut impl FnMut(Transfer),
+        stall: Duration,
     ) -> Result<Result<(), Error>, Error> {
         // The pool's 1 s default dropped every relayed provider: with UDP blocked, lookup
         // plus handshake over the relay took 1 to 2 s.
@@ -343,12 +373,18 @@ impl Node {
             },
         );
         let mut stream = downloader
-            .download(hash, providers.to_vec())
+            .download(hash, providers)
             .stream()
             .await
             .map_err(network)?;
+        let mut trying = None;
         loop {
-            let Ok(item) = tokio::time::timeout(STALL, stream.next()).await else {
+            let Ok(item) = tokio::time::timeout(stall, stream.next()).await else {
+                // The downloader only moves on when a provider fails, and this one is still
+                // connected.
+                if let Some(id) = trying {
+                    self.demote(id);
+                }
                 return Ok(Err(Error::Invalid(
                     "download stalled for 30 seconds; retry to resume".into(),
                 )));
@@ -368,6 +404,8 @@ impl Node {
                     }
                     emit(Transfer::Progress(bytes));
                 }
+                Some(DownloadProgressItem::TryProvider { id, .. }) => trying = Some(id),
+                Some(DownloadProgressItem::ProviderFailed { id, .. }) => self.demote(id),
                 Some(DownloadProgressItem::Error(e)) => return Ok(Err(network(e))),
                 Some(DownloadProgressItem::DownloadError) => {
                     return Ok(Err(Error::Invalid(
@@ -754,6 +792,95 @@ mod tests {
         .await
         .unwrap();
     }
+    #[test]
+    fn failed_providers_go_last_in_order_of_failure() {
+        let [a, b, c] = [1, 2, 3].map(|n| iroh::SecretKey::from_bytes(&[n; 32]).public());
+        assert_eq!(by_reliability(&[a, b, c], &[]), [a, b, c]);
+        assert_eq!(by_reliability(&[a, b, c], &[a]), [b, c, a]);
+        assert_eq!(by_reliability(&[a, b, c], &[c, a]), [b, c, a]);
+        assert_eq!(by_reliability(&[a, b], &[b, a]), [b, a]);
+        assert_eq!(by_reliability(&[a], &[c]), [a]);
+        assert!(by_reliability(&[], &[a]).is_empty());
+    }
+    /// Accept connections and never answer a request, as a suspended seeder does.
+    async fn silent_provider() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .alpns(vec![iroh_blobs::ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let addr = serde_json::to_string(&endpoint.addr()).unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Some(incoming) = endpoint.accept().await {
+                if let Ok(connection) = incoming.await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    held.push(connection);
+                }
+            }
+        });
+        (addr, accepted)
+    }
+    #[tokio::test]
+    async fn fetch_leaves_a_silent_provider_for_the_next_one() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let seed = Node::open(a.path(), true).await.unwrap();
+            let receiver = Node::open(b.path(), true).await.unwrap();
+            let (silent, accepted) = silent_provider().await;
+            let from = [silent, seed.address().unwrap()];
+            let patience = Patience {
+                stall: Duration::from_secs(1),
+                ..PATIENCE
+            };
+            let first = seed.import_bytes(&[1; 64 * 1024]).await.unwrap();
+            receiver
+                .fetch_within(first, &from, 64 * 1024, |_| {}, patience)
+                .await
+                .unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+            // The next file starts with the provider that works.
+            let second = seed.import_bytes(&[2; 64 * 1024]).await.unwrap();
+            receiver
+                .fetch_within(second, &from, 64 * 1024, |_| {}, patience)
+                .await
+                .unwrap();
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+            receiver.shutdown().await.unwrap();
+            seed.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn a_provider_that_refuses_a_file_goes_behind_the_others() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let homes = [(); 3].map(|()| tempfile::tempdir().unwrap());
+            let closed = Node::restricted(homes[0].path(), true).await.unwrap();
+            let open = Node::open(homes[1].path(), true).await.unwrap();
+            let receiver = Node::open(homes[2].path(), true).await.unwrap();
+            let id = open.import_bytes(&[3; 64 * 1024]).await.unwrap();
+            closed.import_bytes(&[3; 64 * 1024]).await.unwrap();
+            let from = [closed.address().unwrap(), open.address().unwrap()];
+            receiver.fetch(id, &from, 64 * 1024, |_| {}).await.unwrap();
+            let refused: Vec<_> = receiver
+                .failures()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(refused, [closed.id()]);
+            for node in [receiver, open, closed] {
+                node.shutdown().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
     #[tokio::test]
     async fn fetch_gives_up_when_attempts_bring_nothing() {
         tokio::time::timeout(Duration::from_secs(30), async {
@@ -769,7 +896,10 @@ mod tests {
                         &[addr],
                         bytes.len() as u64,
                         |_| {},
-                        Duration::from_secs(3)
+                        Patience {
+                            total: Duration::from_secs(3),
+                            ..PATIENCE
+                        }
                     )
                     .await
                     .is_err()
@@ -796,15 +926,19 @@ mod restricted_tests {
         let available = sender.import_bytes(b"shared").await.unwrap();
         let private = sender.import_bytes(b"excluded").await.unwrap();
         let peers = [sender.address().unwrap()];
+        let once = Patience {
+            total: Duration::ZERO,
+            ..PATIENCE
+        };
         sender.share(HashSet::from([available])).unwrap();
         receiver
-            .fetch_within(available, &peers, 64, |_| {}, Duration::ZERO)
+            .fetch_within(available, &peers, 64, |_| {}, once)
             .await
             .unwrap();
         assert_eq!(receiver.read(available, 64).await.unwrap(), b"shared");
         assert!(
             receiver
-                .fetch_within(private, &peers, 64, |_| {}, Duration::ZERO)
+                .fetch_within(private, &peers, 64, |_| {}, once)
                 .await
                 .is_err()
         );

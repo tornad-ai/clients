@@ -69,6 +69,10 @@ link is on that volume. This case necessarily retains one copy per volume;
 iroh-blobs deletes only through garbage collection, so one run protects every other
 blob. Anchors on another volume stay with the user-owned output they serve. No manual fallback silently doubles same-volume storage.
 
+Providers are tried in catalog order, then live hints. One that fails, or sends no
+verified byte for 30 seconds, goes behind the others for the rest of the operation.
+It is never excluded, so a lone provider is still retried.
+
 Four blobs download concurrently. Each progress event names its file; events
 for that file follow `started`, monotonic `progress` or `cached`, then `finished`.
 `finished` means transport verification completed; the installation is published
