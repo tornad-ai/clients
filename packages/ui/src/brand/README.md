@@ -29,7 +29,7 @@ as decoration on search, model, forum, settings or transfer screens.
 | --- | --- | --- |
 | Canvas | #FFFFFF | #122123 |
 | Main ink | #172A2C | #F2F7F5 |
-| Supporting text | #667477 | #A3B6B5 |
+| Supporting text | #637174 | #A3B6B5 |
 | Quiet surface | #F4F7F6 | #1A2E30 |
 | Hairline | #E6EBE9 | #2A3C3E |
 | Link / selected text | #006F63 | #77DBBF |
