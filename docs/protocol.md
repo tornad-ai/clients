@@ -70,6 +70,24 @@ An indexer can then publish with no iroh node, as tornad.ai does. The field is o
 empty, so earlier pointers keep their exact bytes.
 Pointers are at most 800 JSON bytes with 1–8 providers or at least one mirror.
 
+Sequence is at most 2^53-1 and **must equal the pkarr timestamp** (microsecond integer).
+Publishers should use an increasing microsecond timestamp. This binds application rollback
+checks to DHT ordering. `tornad source publish` uses the current time in microseconds, or
+the last accepted sequence plus one when the clock is behind it, and saves the new pointer
+before announcing it. The serialized DNS packet must also fit pkarr's 1000-byte payload
+bound.
+
+The cached wire packet is `<public key:32><signature:64><timestamp:8 big endian><DNS>`.
+The client verifies the packet through pkarr before parsing the TXT record. It
+rejects a lower sequence or different content at an equal sequence. Equal records
+are idempotent. Source history is persisted by public key, surviving alias removal
+and re-addition. Changing a source key is an explicit remove/add trust decision.
+Key rotation has no implicit delegation in v1.
+
+`SignedPointer` in tornad-core is a separate offline Ed25519 JSON envelope used by
+publisher integrations. It is not the pkarr wire packet. Production source lookup
+and CLI offline sync both require the pkarr packet format described above.
+
 ## Optional provider hints
 
 The signed seeder payload can include `discoverable: true`. Absence means false.
@@ -98,23 +116,7 @@ node serves. The answer carries up to 8 challenges
 iroh exports it (the 8-byte little-endian size, then the BLAKE3 tree nodes and the leaf in
 pre-order). The indexer checks it with the hash and size alone, so it needs no weights,
 and a node cannot claim a file it does not hold. Indexers should count one seeder per
-public address (an IPv4 address, an IPv6 /64) and only for versions proved recently. Sequence is at most 2^53-1
-and **must equal the pkarr timestamp** (microsecond integer). Publishers should use
-an increasing microsecond timestamp. This binds application rollback checks to DHT
-ordering. `tornad source publish` uses the current time in microseconds, or the last
-accepted sequence plus one when the clock is behind it, and saves the new pointer
-before announcing it. The serialized DNS packet must also fit pkarr's 1000-byte payload bound.
-
-The cached wire packet is `<public key:32><signature:64><timestamp:8 big endian><DNS>`.
-The client verifies the packet through pkarr before parsing the TXT record. It
-rejects a lower sequence or different content at an equal sequence. Equal records
-are idempotent. Source history is persisted by public key, surviving alias removal
-and re-addition. Changing a source key is an explicit remove/add trust decision.
-Key rotation has no implicit delegation in v1.
-
-`SignedPointer` in tornad-core is a separate offline Ed25519 JSON envelope used by
-publisher integrations. It is not the pkarr wire packet. Production source lookup
-and CLI offline sync both require the pkarr packet format described above.
+public address (an IPv4 address, an IPv6 /64) and only for versions proved recently.
 
 ## Catalog snapshots and activation
 
@@ -138,16 +140,25 @@ Unix. Malformed or broadly readable Unix keys are rejected rather than replaced.
 Windows key protection relies on the current user's application-directory ACLs.
 
 Partial downloads have durable tags, so retrying can resume verified ranges. The
-receiver exports into a fresh temporary directory, checks each file's length and
-hash, then renames the complete model and records the installation. Existing output
-directories are not intentionally overwritten. Power loss between directory rename
-and registry update may leave an unregistered complete directory; move it aside or
-remove it before retrying. Custom output directories remain user-owned.
+receiver exports into a fresh temporary directory, checks each file's length, then
+renames the complete model and records the installation. The hashes were checked as
+the bytes arrived. Existing output directories are not intentionally overwritten.
+Power loss between directory rename and registry update may leave an unregistered
+complete directory; move it aside or remove it before retrying. Custom output
+directories remain user-owned.
 
-`seed` serves the node's cached blobs and republishes enabled cached source packets
-every 30 minutes. Optional model ids select installations to verify and reimport;
-they are not an access-control list. Remove does not purge shared cached blobs.
-Never import private content into a node that will be seeded publicly.
+`seed` serves an explicit list of blobs and refuses every other hash, even one its
+store holds: the manifests and files of installed models that are shared, the saved
+catalogs of enabled sources, and the complete versions this home publishes or
+mirrors. It checks installed files against their hashes first, because people can
+edit them. Optional model ids narrow the installed models. Setting a model private
+leaves out its files, unless another shared model uses them. `seed` also republishes
+the packets of enabled sources every 30 minutes. `remove` deletes the blobs no other
+installation uses. Still, never import private content into a node that will be
+seeded publicly.
+
+Browsers download from the same seeders over WebRTC, under the same list. See
+[browser downloads](network-testing.md#browser-downloads-experimental).
 
 Endpoint discovery uses iroh's N0 preset plus iroh-mainline-address-lookup 0.6.1.
 Pkarr source lookup uses a separate mainline client: the two dependencies currently
