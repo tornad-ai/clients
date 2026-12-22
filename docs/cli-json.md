@@ -44,6 +44,8 @@ when sharing is paused for this home. Running states are `starting`,
 `sharing` and `paused` with `pid`, `local_only` and `discoverable`.
 Only `sharing` includes the public `endpoint` ID. It also includes an encoded
 loopback `address` for `--from` when `local_only` is true. The PID is diagnostic.
+`problems` lists, as sentences, what sharing left out, such as a damaged model. It is
+absent when there is nothing to report.
 Use `seed --stop` on the same home to request shutdown.
 
 `mirror DIRECTORY --report FILE` returns `{"mirrored","skipped","failed"}` counts and

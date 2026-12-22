@@ -1,4 +1,4 @@
-use crate::{Client, ContentId, Error, Event, Manifest, ModelRef};
+use crate::{Client, ContentId, Entry, Error, Event, Manifest, ModelRef, Pointer, Source};
 use std::collections::{BTreeSet, HashSet};
 use std::{future::Future, path::Path, time::Duration};
 use tornad_net::{Node, SourceDiscovery};
@@ -82,10 +82,19 @@ impl Client {
         let service = async {
             let mut allowed = SharedSet::default();
             for entry in selected {
-                super::download::verify_directory(&entry.path, &entry.manifest).await?;
+                if let Err(e) = super::download::check_installed(&entry).await {
+                    if !selectors.is_empty() {
+                        return Err(e);
+                    }
+                    // One damaged model must not stop the others.
+                    emit(Event::Warning {
+                        message: format!("Not shared: {e}"),
+                    });
+                    continue;
+                }
                 node.import_bytes(&entry.manifest.bytes()?).await?;
                 for file in &entry.manifest.files {
-                    // verify_directory checked mutable exports. Keep the stable reference
+                    // check_installed checked mutable exports. Keep the stable reference
                     // when present; rebuild a missing cache with a link, never another copy.
                     if node.fetch(file.hash, &[], file.size, |_| {}).await.is_err() {
                         node.retain_file(&entry.path.join(&file.path), file.hash)
@@ -106,12 +115,16 @@ impl Client {
             let mut packets = Vec::new();
             let mut targets = Vec::new();
             for source in self.sources().into_iter().filter(|s| s.enabled) {
-                if let Some(pointer) = self.saved_pointer(&source)? {
-                    let snapshot = self
-                        .paths
-                        .snapshots()
-                        .join(format!("{}.sqlite", pointer.catalog));
-                    node.import_file(&snapshot, pointer.catalog).await?;
+                let saved = self.import_catalog(&node, &source).await;
+                let saved = saved.unwrap_or_else(|_| {
+                    // An update downloads it again. The models stay shared meanwhile.
+                    let name = &source.name;
+                    emit(Event::Warning {
+                        message: format!("{name}: saved catalog unreadable; update this source"),
+                    });
+                    None
+                });
+                if let Some((pointer, entries)) = saved {
                     packets.push((
                         source.public_key,
                         std::fs::read(self.paths.packet(&source))?,
@@ -121,7 +134,7 @@ impl Client {
                     // locally signed publication with this exact snapshot can do so.
                     let published_here = self.local_preview(&source, pointer.catalog).is_some();
                     let mut catalog = BTreeSet::new();
-                    for entry in tornad_catalog::Catalog::open(&snapshot)?.entries()? {
+                    for entry in entries {
                         let id = entry.manifest.id()?;
                         catalog.insert(id);
                         if published_here
@@ -194,6 +207,24 @@ impl Client {
         result?;
         shutdown?;
         Ok(())
+    }
+
+    /// Put the saved snapshot of `source`, if any, in the store and list its versions.
+    async fn import_catalog(
+        &self,
+        node: &Node,
+        source: &Source,
+    ) -> Result<Option<(Pointer, Vec<Entry>)>, Error> {
+        let Some(pointer) = self.saved_pointer(source)? else {
+            return Ok(None);
+        };
+        let snapshot = self
+            .paths
+            .snapshots()
+            .join(format!("{}.sqlite", pointer.catalog));
+        node.import_file(&snapshot, pointer.catalog).await?;
+        let entries = tornad_catalog::Catalog::open(&snapshot)?.entries()?;
+        Ok(Some((pointer, entries)))
     }
 }
 

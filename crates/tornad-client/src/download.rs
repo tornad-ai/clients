@@ -189,7 +189,7 @@ impl Client {
             .position(|e| e.id == id && destination.as_ref().is_none_or(|path| path == &e.path))
         {
             let entry = &installed[index];
-            verify_directory(&entry.path, &entry.manifest).await?;
+            check_installed(entry).await?;
             if set_sharing(&mut installed, id, shared) {
                 self.save_installed(&installed)?;
             }
@@ -484,12 +484,28 @@ const SPARE: u64 = 1_000_000_000;
 fn gigabytes(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
-pub(crate) async fn verify_directory(path: &Path, manifest: &Manifest) -> Result<(), Error> {
+/// Check the files of an installation. People can move or edit them, so say how to repair it.
+pub(crate) async fn check_installed(entry: &Installed) -> Result<(), Error> {
+    let checked = verify_directory(&entry.path, &entry.manifest).await;
+    checked.map_err(|e| {
+        let name = &entry.manifest.name;
+        Error::Invalid(format!(
+            "{name} is damaged ({e}). Remove it, then download it again"
+        ))
+    })
+}
+async fn verify_directory(path: &Path, manifest: &Manifest) -> Result<(), Error> {
     for file in &manifest.files {
         let mut cursor = path.to_path_buf();
         for part in file.path.split('/') {
             cursor.push(part);
-            if std::fs::symlink_metadata(&cursor)?.file_type().is_symlink() {
+            let found = std::fs::symlink_metadata(&cursor).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    Error::Invalid(format!("missing file: {}", path.join(&file.path).display()))
+                }
+                _ => e.into(),
+            })?;
+            if found.file_type().is_symlink() {
                 return Err(Error::Invalid(
                     "model directory contains a symbolic link".into(),
                 ));

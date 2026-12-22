@@ -65,8 +65,8 @@ impl Drop for Home {
     }
 }
 
-#[test]
-fn two_downloads_are_reseeded_after_the_original_peer_stops() {
+/// A home that publishes and shares two small models, with their ids.
+fn demo_source() -> (Home, [String; 2]) {
     let source = Home::new();
     for model in ["tiny", "small"] {
         let folder = source.0.path().join("models").join(model);
@@ -91,6 +91,12 @@ fn two_downloads_are_reseeded_after_the_original_peer_stops() {
         format!("tornad:{}", model["id"].as_str().unwrap())
     });
     source.ok(&["seed", "--background"]);
+    (source, ids)
+}
+
+#[test]
+fn two_downloads_are_reseeded_after_the_original_peer_stops() {
+    let (source, ids) = demo_source();
     let origin = source.ready();
     let from = origin["address"].as_str().unwrap();
     let pod = Home::new();
@@ -131,6 +137,29 @@ fn two_downloads_are_reseeded_after_the_original_peer_stops() {
     pod.ok(&["seed", "--background"]);
     pod.ready();
     assert_eq!(pod.ok(&["list"]).as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_damaged_model_is_left_out_and_named_in_the_status() {
+    let (source, ids) = demo_source();
+    let origin = source.ready();
+    let from = origin["address"].as_str().unwrap();
+    let pod = Home::new();
+    let tiny = pod.ok(&["get", &ids[0], "--from", from]);
+    pod.ok(&["get", &ids[1], "--from", from]);
+    assert_eq!(pod.ready().get("problems"), None);
+
+    pod.ok(&["seed", "--stop"]);
+    fs::remove_dir_all(tiny["path"].as_str().unwrap()).unwrap();
+    pod.ok(&["seed", "--background"]);
+    let status = pod.ready();
+    let problems = status["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{status}");
+    let problem = problems[0].as_str().unwrap();
+    assert!(problem.contains("demo/tiny is damaged"), "{problem}");
+
+    pod.ok(&["remove", &ids[0]]);
+    assert_eq!(pod.ready().get("problems"), None);
 }
 
 #[test]
