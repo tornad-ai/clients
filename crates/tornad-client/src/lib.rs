@@ -15,7 +15,9 @@ mod source_publish;
 mod sync;
 mod transfer;
 
-pub use config::{Client, OFFICIAL_SOURCE, OFFICIAL_SOURCE_KEY, Paths, official_source};
+pub use config::{
+    Client, MIN_UPLOAD_LIMIT, OFFICIAL_SOURCE, OFFICIAL_SOURCE_KEY, Paths, official_source,
+};
 pub use download::{DownloadOptions, Installed, Removed};
 pub use mirror::{MirrorLine, MirrorSummary, Refused, readme_license, retain, walk};
 pub use publish::{Credentials, DeviceCode, Published, PushSummary, Pushed};

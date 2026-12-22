@@ -18,6 +18,7 @@ use tornad_client::{BrowserStats, Client, Event, Paths};
 const POLL: Duration = Duration::from_millis(250);
 const WAIT: Duration = Duration::from_secs(15);
 const OWNER: &str = "the background seeder (tornad seed --stop)";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +32,9 @@ enum Phase {
 pub(crate) struct Status {
     state: Phase,
     pid: u32,
+    // Replacing the program leaves the old worker running. Up to 0.2.0 it does not say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
     local_only: bool,
     discoverable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +208,8 @@ pub(crate) struct Service(PathBuf);
 // Keep the request visible until the foreground client and its store have dropped.
 // The worker and the foreground command can never own the turn at the same time.
 pub(crate) struct Access {
+    /// The worker comes from another version of the program, which may ignore a new setting.
+    pub other_version: bool,
     _turn: File,
     _request: File,
 }
@@ -328,6 +334,7 @@ impl Service {
         let request = acquire(self.file("request.lock")?).await?;
         let turn = acquire(self.file("turn.lock")?).await?;
         Ok(Some(Access {
+            other_version: status.version.as_deref() != Some(VERSION),
             _request: request,
             _turn: turn,
         }))
@@ -479,6 +486,7 @@ impl Service {
         let mut status = Status {
             state: Phase::Starting,
             pid: process::id(),
+            version: Some(VERSION.into()),
             webrtc: verbose.then(Vec::new),
             local_only,
             discoverable,
@@ -684,6 +692,7 @@ mod tests {
         let local = Status {
             state: Phase::Sharing,
             pid: 1,
+            version: None,
             webrtc: None,
             local_only: true,
             discoverable: false,

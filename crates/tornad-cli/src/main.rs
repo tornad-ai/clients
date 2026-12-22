@@ -70,6 +70,9 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
                 .await?
                 .print(cli.json, cli.verbose > 0);
         }
+        Command::UploadLimit { limit: None } => {
+            return print_upload_limit(paths.upload_limit()?, false, cli.json);
+        }
         Command::List => {
             let entries = paths.installed()?;
             return output::result(&entries, &render::installed(&entries), cli.json);
@@ -83,7 +86,9 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
         | Command::Source { .. }
         | Command::Push { .. }
         | Command::Mirror { .. }
-        | Command::Remove { .. } => service.foreground(cli).await?,
+        | Command::Remove { .. }
+        // A running worker hands over the home, then reads the new limit when it resumes.
+        | Command::UploadLimit { .. } => service.foreground(cli).await?,
         _ => None,
     };
     let mut client = Client::open(paths, cli.local_only)?;
@@ -541,6 +546,12 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
                 cli.json,
             )?;
         }
+        Command::UploadLimit { limit } => {
+            let limit = limit.and_then(|limit| limit.0);
+            client.set_upload_limit(limit)?;
+            let restart = access.as_ref().is_some_and(|access| access.other_version);
+            print_upload_limit(limit, restart, cli.json)?;
+        }
         Command::SeedWorker { .. } => unreachable!("handled before opening the client"),
         Command::Seed {
             models,
@@ -560,6 +571,29 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn print_upload_limit(
+    limit: Option<std::num::NonZeroU64>,
+    restart: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let mut text = match limit {
+        Some(limit) => format!(
+            "Sharing uploads at most {} MB/s, for all peers together.\n",
+            limit.get() as f64 / 1e6
+        ),
+        None => "Sharing has no upload limit.\n".into(),
+    };
+    let mut result = serde_json::json!({ "upload_limit": limit });
+    if restart {
+        text.push_str(
+            "The background seeder comes from another version and may ignore this. \
+             Run tornad seed --stop, then tornad seed --background.\n",
+        );
+        result["restart_needed"] = true.into();
+    }
+    output::result(&result, &text, json)
 }
 
 /// This computer's name for the device list on the site; generic when unknown.

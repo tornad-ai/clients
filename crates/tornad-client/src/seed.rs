@@ -73,10 +73,11 @@ impl Client {
                 selected.push(matches[0].clone());
             }
         }
-        let node = Node::seeder_with_stats(
+        let node = Node::seeder_with(
             &self.paths.node(),
             self.local_only,
             self.browser_stats.clone(),
+            self.paths.upload_limit()?,
         )
         .await?;
         let service = async {
