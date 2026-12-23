@@ -149,13 +149,13 @@ directories remain user-owned.
 
 `seed` serves an explicit list of blobs and refuses every other hash, even one its
 store holds: the manifests and files of installed models that are shared, the saved
-catalogs of enabled sources, and the complete versions this home publishes or
-mirrors. It checks installed files against their hashes first, because people can
-edit them. Optional model ids narrow the installed models. Setting a model private
-leaves out its files, unless another shared model uses them. `seed` also republishes
-the packets of enabled sources every 30 minutes. `remove` deletes the blobs no other
-installation uses. Still, never import private content into a node that will be
-seeded publicly.
+catalogs of enabled sources, and the complete versions of a catalog signed here with
+`source publish` or of a mirror report given with `--report`. It checks installed files
+against their hashes first, because people can edit them. Optional model ids narrow the
+installed models. Setting a model private leaves out its files, unless another shared
+model uses them. `seed` also republishes the packets of enabled sources every 30 minutes.
+`remove` deletes the blobs no other installation uses. Still, never import private
+content into a node that will be seeded publicly.
 
 Browsers download from the same seeders over WebRTC, under the same list. See
 [browser downloads](network-testing.md#browser-downloads-experimental).

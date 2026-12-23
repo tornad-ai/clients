@@ -229,7 +229,7 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
                     let key = invitation.key;
                     let link = invitation.preview.unwrap_or(invitation.url);
                     let action = if *serve {
-                        "Sharing the cache until Ctrl-C."
+                        "Sharing until Ctrl-C."
                     } else if report.is_some() {
                         "Keep this home online with tornad seed --report <report>."
                     } else {
