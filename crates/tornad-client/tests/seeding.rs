@@ -58,6 +58,9 @@ async fn installed_models_can_be_reseeded_and_cancelled_cleanly() {
                 .set_model_sharing(ContentId::of(b"missing"), true)
                 .is_err()
         );
+        // Two seconds for this file, so that sharing visibly follows the saved limit.
+        let limit = std::num::NonZeroU64::new(content.len() as u64 / 2);
+        client.set_upload_limit(limit).unwrap();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let mut ready_tx = Some(ready_tx);
@@ -78,9 +81,12 @@ async fn installed_models_can_be_reseeded_and_cancelled_cleanly() {
         let receiving = async {
             let address = ready_rx.await.unwrap();
             let node = Node::open(receiver_home.path(), true).await.unwrap();
+            let started = std::time::Instant::now();
             node.fetch(hash, &[address], content.len() as u64, |_| {})
                 .await
                 .unwrap();
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_millis() > 1_800, "{elapsed:?}");
             assert_eq!(
                 ContentId::of(&node.read(hash, content.len() as u64).await.unwrap()),
                 hash

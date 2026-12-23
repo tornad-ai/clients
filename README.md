@@ -50,6 +50,14 @@ starting the seeder to keep native sharing only. Local-only mode never uses STUN
 | Check the worker | `tornad seed --status` |
 | Pause automatic sharing for this CLI home | `tornad seed --stop` |
 | Resume automatic sharing | `tornad seed --background` |
+| Upload at most 2.5 MB/s, all peers together | `tornad upload-limit 2.5` |
+| Lift the limit | `tornad upload-limit off` |
+
+The upload limit counts model data, so allow a few percent more on the wire. A running
+CLI worker restarts sharing to apply it, and first reads the shared files again, about a
+second per gigabyte. Meanwhile, downloads continue from another provider. Without one
+they wait two minutes, then stop, and resume when run again. For Studio, quit it from
+its tray menu, set the limit on the same home, then open it again.
 
 An exclusion persists for the same content ID across re-downloads and exports.
 Choose versions in Studio’s Library or inspect the choices with `tornad list`.

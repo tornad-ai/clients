@@ -74,6 +74,8 @@ impl Client {
                 selected.push(matches[0].clone());
             }
         }
+        // A damaged setting shows at once, not after minutes of reading.
+        let limit = self.paths.upload_limit()?;
         // Shutdown must also interrupt verification of multi-GB exports and relay startup.
         tokio::pin!(until);
         let check = async {
@@ -99,10 +101,11 @@ impl Client {
         // Other models, mirrors and publications can have the same files. The store forgets
         // them, which it can only do while it is closed, and takes those of an intact model.
         Node::purge(&self.paths.node(), &edited).await?;
-        let node = Node::seeder_with_stats(
+        let node = Node::seeder_with(
             &self.paths.node(),
             self.local_only,
             self.browser_stats.clone(),
+            limit,
         )
         .await?;
         let service = async {

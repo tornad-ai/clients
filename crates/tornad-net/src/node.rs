@@ -23,6 +23,7 @@ use iroh_blobs::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -107,27 +108,41 @@ pub struct Node {
 impl Node {
     /// Open a stable identity and store. Local-only mode disables relays and public discovery.
     pub async fn open(root: &Path, local_only: bool) -> Result<Self, Error> {
-        Self::open_with_policy(root, local_only, None, false, None).await
+        Self::open_with_policy(root, local_only, None, false, None, None).await
     }
 
     /// Open with incoming transfers denied until the validated shared set is ready.
     pub async fn restricted(root: &Path, local_only: bool) -> Result<Self, Error> {
-        Self::open_with_policy(root, local_only, Some(Default::default()), false, None).await
+        let closed = Some(Default::default());
+        Self::open_with_policy(root, local_only, closed, false, None, None).await
     }
 
     /// Open a restricted seeder. Public seeders accept browsers unless explicitly disabled.
     pub async fn seeder(root: &Path, local_only: bool) -> Result<Self, Error> {
-        Self::seeder_with_stats(root, local_only, None).await
+        Self::seeder_with(root, local_only, None, None).await
     }
 
-    /// Like [Self::seeder], with optional bounded local WebRTC diagnostics.
-    pub async fn seeder_with_stats(
+    /// Like [Self::seeder], with optional bounded local WebRTC diagnostics, and an optional
+    /// limit in bytes per second for all peers together, browsers included.
+    pub async fn seeder_with(
         root: &Path,
         local_only: bool,
         stats: Option<tokio::sync::mpsc::Sender<crate::BrowserStats>>,
+        upload_limit: Option<NonZeroU64>,
     ) -> Result<Self, Error> {
         let browser = browser_enabled(local_only, std::env::var_os("TORNAD_WEBRTC").as_deref());
-        Self::open_with_policy(root, local_only, Some(Default::default()), browser, stats).await
+        let closed = Some(Default::default());
+        Self::open_with_policy(root, local_only, closed, browser, stats, upload_limit).await
+    }
+
+    /// Like [Self::restricted], with the upload limit of [Self::seeder_with].
+    pub async fn restricted_with(
+        root: &Path,
+        local_only: bool,
+        upload_limit: Option<NonZeroU64>,
+    ) -> Result<Self, Error> {
+        let closed = Some(Default::default());
+        Self::open_with_policy(root, local_only, closed, false, None, upload_limit).await
     }
 
     /// Authorize exactly these verified hashes for the lifetime of this node.
@@ -144,6 +159,7 @@ impl Node {
         sharing: Option<crate::sharing::Sharing>,
         browser: bool,
         stats: Option<tokio::sync::mpsc::Sender<crate::BrowserStats>>,
+        upload_limit: Option<NonZeroU64>,
     ) -> Result<Self, Error> {
         std::fs::create_dir_all(root)?;
         let key = identity::load_or_create(&root.join("node.key"))?;
@@ -174,7 +190,8 @@ impl Node {
                 return Err(network(e));
             }
         };
-        let protocol = BlobsProtocol::new(&store, sharing.as_ref().map(|s| s.intercept()));
+        let events = sharing.as_ref().map(|s| s.intercept(upload_limit));
+        let protocol = BlobsProtocol::new(&store, events);
         let mut router = Router::builder(endpoint.clone());
         if browser && sharing.is_some() {
             let stun = stun_url(std::env::var("TORNAD_STUN_URL").ok());
@@ -1015,6 +1032,79 @@ mod tests {
 #[cfg(test)]
 mod restricted_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_upload_limit_covers_all_peers_together() {
+        const SIZE: usize = 1024 * 1024;
+        let homes = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let limit = NonZeroU64::new(1_000_000);
+        let sender = Node::seeder_with(homes[0].path(), true, None, limit)
+            .await
+            .unwrap();
+        let [a, b] = [1, 2].map(|n| vec![n; SIZE]);
+        let ids = [
+            sender.import_bytes(&a).await.unwrap(),
+            sender.import_bytes(&b).await.unwrap(),
+        ];
+        sender.share(HashSet::from(ids)).unwrap();
+        let from = [sender.address().unwrap()];
+        let mut receivers = Vec::new();
+        for home in &homes[1..] {
+            receivers.push(Node::open(home.path(), true).await.unwrap());
+        }
+        let started = Instant::now();
+        let (first, second) = tokio::join!(
+            receivers[0].fetch(ids[0], &from, SIZE as u64, |_| {}),
+            receivers[1].fetch(ids[1], &from, SIZE as u64, |_| {}),
+        );
+        // 2 MiB at 1 MB/s for both peers together; one limit per peer would take half of it.
+        let elapsed = started.elapsed();
+        first.unwrap();
+        second.unwrap();
+        assert!(elapsed > Duration::from_millis(1_900), "{elapsed:?}");
+        for node in receivers {
+            node.shutdown().await.unwrap();
+        }
+        sender.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_paced_upload_delays_no_other_answer() {
+        let homes = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        // Each chunk of this upload waits for more than a minute.
+        let limit = NonZeroU64::new(200);
+        let sender = Node::seeder_with(homes[0].path(), true, None, limit)
+            .await
+            .unwrap();
+        let slow = sender.import_bytes(&[1; 256 * 1024]).await.unwrap();
+        let private = sender.import_bytes(b"excluded").await.unwrap();
+        sender.share(HashSet::from([slow])).unwrap();
+        let from = [sender.address().unwrap()];
+        let paced = Node::open(homes[1].path(), true).await.unwrap();
+        let refused = Node::open(homes[2].path(), true).await.unwrap();
+        let once = Patience {
+            total: Duration::ZERO,
+            ..PATIENCE
+        };
+        let (sending, sent) = tokio::sync::oneshot::channel();
+        let mut sending = Some(sending);
+        let upload = paced.fetch(slow, &from, 256 * 1024, |_| {
+            sending.take().map(|sending| sending.send(()));
+        });
+        let asked = async {
+            sent.await.unwrap();
+            refused.fetch_within(private, &from, 64, |_| {}, once).await
+        };
+        tokio::select! {
+            _ = upload => panic!("a paced upload cannot be over yet"),
+            answer = tokio::time::timeout(Duration::from_secs(20), asked) => {
+                assert!(answer.expect("the refusal waited for the upload").is_err());
+            }
+        }
+        for node in [paced, refused, sender] {
+            node.shutdown().await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn a_peer_cannot_read_or_prove_an_unlisted_cached_blob() {

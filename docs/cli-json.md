@@ -47,6 +47,10 @@ loopback `address` for `--from` when `local_only` is true. The PID is diagnostic
 `problems` lists, as sentences, what sharing left out, such as a damaged model. It is
 absent when there is nothing to report.
 Use `seed --stop` on the same home to request shutdown.
+`upload-limit` returns `{"upload_limit":2500000}`, in bytes per second for all
+peers together, or `null` without a limit. `"restart_needed":true` means that the
+background worker comes from another version and may ignore the limit until it is
+restarted. Running states name that `version`, except from workers up to 0.2.0.
 
 `mirror DIRECTORY --report FILE` returns `{"mirrored","skipped","failed"}` counts and
 appends one line per `<author>/<repo>` to the report: `{"v":1,"id":...,"entry":...,"refused":[{"path","reason"}]}`

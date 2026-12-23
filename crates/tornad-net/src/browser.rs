@@ -354,7 +354,7 @@ mod tests {
         let private = store.blobs().add_slice(b"private").await.unwrap();
         let policy = Sharing::default();
         policy.activate([ContentId::of(&data)].into()).unwrap();
-        let blobs = BlobsProtocol::new(&store, Some(policy.intercept()));
+        let blobs = BlobsProtocol::new(&store, Some(policy.intercept(None)));
         let mut provider = if probed {
             tornad_rtc::bind_probed(SecretKey::generate(), iroh_blobs::ALPN)
                 .await

@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::{num::NonZeroU64, path::PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -104,6 +104,12 @@ pub(crate) enum Command {
         )]
         report: Option<PathBuf>,
     },
+    /// Show or set how much sharing may upload, for all peers together.
+    UploadLimit {
+        /// Megabytes per second, such as 2.5, or off. Omit it to show the current limit.
+        #[arg(value_parser = upload_limit)]
+        limit: Option<UploadLimit>,
+    },
     /// List completed local installations.
     List,
     /// Mirror Hugging Face snapshots (`<author>/<repo>`) into the store and a JSONL report.
@@ -155,6 +161,24 @@ pub(crate) enum Command {
     #[command(external_subcommand)]
     Query(Vec<String>),
 }
+/// Bytes per second, or None to lift the limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UploadLimit(pub Option<NonZeroU64>);
+
+fn upload_limit(text: &str) -> Result<UploadLimit, &'static str> {
+    if text == "off" {
+        return Ok(UploadLimit(None));
+    }
+    // Refuse it here: a running worker has already paused when the client checks it again.
+    text.parse::<f64>()
+        .ok()
+        .filter(|megabytes| megabytes.is_finite())
+        .and_then(|megabytes| NonZeroU64::new((megabytes * 1e6).round() as u64))
+        .filter(|limit| limit.get() >= tornad_client::MIN_UPLOAD_LIMIT)
+        .map(|limit| UploadLimit(Some(limit)))
+        .ok_or("expected megabytes per second, such as 2.5 and at least 0.1, or off")
+}
+
 #[derive(Subcommand)]
 pub(crate) enum SourceCommand {
     /// Print the HTTPS and native links for an existing source.
@@ -252,6 +276,24 @@ pub(crate) enum SourceCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_limits_are_megabytes_per_second_or_off() {
+        for (text, expected) in [
+            ("2.5", Some(2_500_000)),
+            ("0.1", Some(100_000)),
+            ("40", Some(40_000_000)),
+            ("off", None),
+        ] {
+            assert_eq!(
+                upload_limit(text),
+                Ok(UploadLimit(expected.and_then(NonZeroU64::new)))
+            );
+        }
+        for bad in ["", "0", "0.05", "-1", "inf", "nan", "2.5MB", "none"] {
+            assert!(upload_limit(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn login_defaults_to_the_beta_catalog_and_accepts_independent_sites() {

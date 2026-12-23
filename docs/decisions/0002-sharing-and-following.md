@@ -1,6 +1,6 @@
 # ADR 0002: share per model, follow models, limit uploads
 
-Status: **Sharing implemented. Following and upload limits proposed.**
+Status: **Sharing and `upload_limit` implemented. Following and `share_hours` proposed.**
 Date: 2026-11-05
 
 ## Problem
@@ -59,7 +59,9 @@ keeps what is installed. Following is how the studio "synchronises".
 **Upload limits.** Two settings in the config file, used by `seed` and the studio:
 
 - `upload_limit`: bytes per second for all transfers together, enforced in the
-  throttle handler with one token bucket. Unset means unlimited.
+  throttle handler with one token bucket. Unset means unlimited. Set it with
+  `tornad upload-limit`. It is stored in `config/upload-limit.json`, because older
+  clients reject unknown fields in `sources.json`.
 - `share_hours`: a local time window such as `08:00-23:00`. Outside it, new
   requests are refused with `RateLimited` and running transfers pause at the
   next chunk. Following still downloads.

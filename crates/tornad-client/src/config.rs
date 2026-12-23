@@ -2,6 +2,7 @@ use crate::{Error, Source};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
+    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 use tornad_catalog::atomic_write;
@@ -32,6 +33,28 @@ impl Paths {
             data: root.join("data"),
         }
     }
+    fn upload_limit_file(&self) -> PathBuf {
+        self.config.join("upload-limit.json")
+    }
+    /// Bytes per second that sharing may send to all peers together, or None without a limit.
+    /// A damaged preference is an error. It must not lift the limit.
+    pub fn upload_limit(&self) -> Result<Option<NonZeroU64>, Error> {
+        let path = self.upload_limit_file();
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        serde_json::from_slice(&bytes)
+            .map_err(Error::from)
+            .and_then(usable)
+            .map_err(|_| {
+                Error::Invalid(format!(
+                    "{} holds no valid upload limit; set it again with tornad upload-limit",
+                    path.display()
+                ))
+            })
+    }
     pub(crate) fn snapshots(&self) -> PathBuf {
         self.data.join("catalogs")
     }
@@ -44,6 +67,19 @@ impl Paths {
         self.data.join("node")
     }
 }
+/// Lowest upload limit, in bytes per second. Downloaders leave a provider that sends nothing
+/// for 30 seconds, so a slower one shared by a few peers would look dead.
+pub const MIN_UPLOAD_LIMIT: u64 = 100_000;
+
+fn usable(limit: Option<NonZeroU64>) -> Result<Option<NonZeroU64>, Error> {
+    if limit.is_some_and(|limit| limit.get() < MIN_UPLOAD_LIMIT) {
+        return Err(Error::Invalid(
+            "the upload limit must be at least 0.1 MB/s".into(),
+        ));
+    }
+    Ok(limit)
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
@@ -202,6 +238,16 @@ impl Client {
         }
     }
 
+    /// Limit what sharing sends to all peers together, for the CLI and Studio alike. It
+    /// applies the next time sharing starts or resumes.
+    pub fn set_upload_limit(&self, limit: Option<NonZeroU64>) -> Result<(), Error> {
+        atomic_write(
+            &self.paths.upload_limit_file(),
+            &serde_json::to_vec(&usable(limit)?)?,
+        )?;
+        Ok(())
+    }
+
     /// Persist the desktop switch independently of the signed sources and CLI sessions.
     pub fn set_background_sharing(&self, on: bool) -> Result<(), Error> {
         atomic_write(
@@ -215,6 +261,28 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn an_upload_limit_is_kept_and_a_damaged_one_is_not_unlimited() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::at(home.path());
+        let client = Client::open(paths.clone(), true).unwrap();
+        assert_eq!(paths.upload_limit().unwrap(), None);
+        for limit in [NonZeroU64::new(MIN_UPLOAD_LIMIT), None] {
+            client.set_upload_limit(limit).unwrap();
+            assert_eq!(paths.upload_limit().unwrap(), limit);
+        }
+        let low = NonZeroU64::new(MIN_UPLOAD_LIMIT - 1);
+        assert!(client.set_upload_limit(low).is_err());
+        assert_eq!(paths.upload_limit().unwrap(), None);
+        for damaged in ["", "0", "5", "-1", "\"fast\""] {
+            std::fs::write(paths.upload_limit_file(), damaged).unwrap();
+            assert!(paths.upload_limit().is_err(), "{damaged}");
+            let sharing = client.seed(&[], None, std::future::pending(), |_| {});
+            let soon = std::time::Duration::from_secs(10);
+            let sharing = tokio::time::timeout(soon, sharing).await;
+            assert!(sharing.expect("sharing started").is_err(), "{damaged}");
+        }
+    }
     #[test]
     fn background_choice_survives_reopen_and_is_scoped_to_one_home() {
         let home = tempfile::tempdir().unwrap();
