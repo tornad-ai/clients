@@ -270,9 +270,9 @@ impl Node {
         std::fs::create_dir_all(&self.exports)?;
         // An older link can lead to another file, which someone changed since. The store must
         // not see it: it would remember this path for the bytes that are there now.
-        if let Ok(linked) = std::fs::metadata(&anchor)
-            && file::file_state(&linked) != file::file_state(&std::fs::metadata(path)?)
-            && file::hash_file(tokio::fs::File::open(&anchor).await?).await? != expected
+        if let Ok(linked) = std::fs::File::open(&anchor)
+            && !file::same(&linked, &std::fs::File::open(path)?)
+            && file::hash_file(linked).await? != expected
         {
             std::fs::remove_file(&anchor).map_err(|e| kept(&anchor, &e))?;
         }

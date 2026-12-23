@@ -92,6 +92,7 @@ pub struct Client {
     pub(crate) config: Config,
     pub(crate) local_only: bool,
     pub(crate) browser_stats: Option<tokio::sync::mpsc::Sender<crate::BrowserStats>>,
+    pub(crate) proven: crate::download::Proven,
     _lock: File,
 }
 /// Alias of the catalog tornad.ai signs, trusted by every new home.
@@ -159,6 +160,7 @@ impl Client {
             config,
             local_only,
             browser_stats: None,
+            proven: Default::default(),
             _lock: lock,
         })
     }
