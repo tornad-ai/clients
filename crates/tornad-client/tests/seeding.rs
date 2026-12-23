@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Seed lifecycle and frontend cancellation using real loopback transfers.
-use std::future::Future;
+use std::{future::Future, path::Path};
 use tornad_client::{Client, ContentId, Event, Installed, Manifest, ModelFile, Paths, Source};
 use tornad_net::Node;
 
@@ -198,34 +198,65 @@ async fn cancelled_start_never_announces_and_releases_the_store() {
     node.shutdown().await.unwrap();
 }
 
-/// Download a one-file model from a throwaway peer, as a user would.
+/// A throwaway peer that offers one-file models.
+struct Origin {
+    node: Node,
+    _home: tempfile::TempDir,
+}
+
+impl Origin {
+    async fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let node = Node::open(home.path(), true).await.unwrap();
+        Self { node, _home: home }
+    }
+    async fn offer(&self, name: &str, version: &str, bytes: &[u8]) -> ContentId {
+        let manifest = Manifest {
+            v: 1,
+            name: name.parse().unwrap(),
+            version: version.into(),
+            license: "MIT".into(),
+            description: String::new(),
+            files: vec![ModelFile {
+                path: "weights.bin".into(),
+                size: bytes.len() as u64,
+                hash: self.node.import_bytes(bytes).await.unwrap(),
+            }],
+            upstream: None,
+        };
+        let manifest = manifest.bytes().unwrap();
+        self.node.import_bytes(&manifest).await.unwrap()
+    }
+    /// Download the model as a user would.
+    async fn get(&self, client: &Client, id: ContentId, output: Option<&Path>) -> Installed {
+        let (id, from) = (id.share_id(), [self.node.address().unwrap()]);
+        let got = client.get(&id, None, &from, output, |_| {}).await;
+        got.unwrap()
+    }
+}
+
 async fn install(client: &Client, name: &str, bytes: &[u8]) -> Installed {
-    let home = tempfile::tempdir().unwrap();
-    let origin = Node::open(home.path(), true).await.unwrap();
-    let manifest = Manifest {
-        v: 1,
-        name: name.parse().unwrap(),
-        version: "1".into(),
-        license: "MIT".into(),
-        description: String::new(),
-        files: vec![ModelFile {
-            path: "weights.bin".into(),
-            size: bytes.len() as u64,
-            hash: origin.import_bytes(bytes).await.unwrap(),
-        }],
-        upstream: None,
-    };
-    let id = origin
-        .import_bytes(&manifest.bytes().unwrap())
-        .await
-        .unwrap();
-    let from = [origin.address().unwrap()];
-    let entry = client
-        .get(&id.share_id(), None, &from, None, |_| {})
-        .await
-        .unwrap();
-    origin.shutdown().await.unwrap();
+    let origin = Origin::new().await;
+    let id = origin.offer(name, "1", bytes).await;
+    let entry = origin.get(client, id, None).await;
+    origin.node.shutdown().await.unwrap();
     entry
+}
+
+/// Seconds a slow machine may need, and seconds without an answer that count as a refusal.
+const SOON: u64 = 30;
+const REFUSED: u64 = 1;
+
+/// Whether a new peer gets `id` from `address` in time.
+async fn received(address: String, id: ContentId, seconds: u64) -> bool {
+    let home = tempfile::tempdir().unwrap();
+    let reader = Node::open(home.path(), true).await.unwrap();
+    let from = [address];
+    let asked = reader.fetch(id, &from, 1 << 20, |_| {});
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(seconds), asked).await;
+    let has = reader.has(id).await.unwrap();
+    reader.shutdown().await.unwrap();
+    has
 }
 
 /// Run `during` with the seeder's address once it serves, then stop it. Returns its warnings.
@@ -269,26 +300,19 @@ async fn a_model_changed_by_hand_does_not_stop_the_others() {
     // Same length, so that only the hash can tell.
     std::fs::write(edited.path.join("weights.bin"), b"modified weights").unwrap();
 
-    let warnings = while_serving(&client, async |address| {
-        let other = tempfile::tempdir().unwrap();
-        let reader = Node::open(other.path(), true).await.unwrap();
+    let mut warnings = while_serving(&client, async |address| {
         let hash = |model: &Installed| model.manifest.files[0].hash;
-        let from = [address];
-        reader.fetch(hash(&kept), &from, 64, |_| {}).await.unwrap();
-        for model in [&deleted, &edited] {
-            let refused = reader.fetch(hash(model), &from, 64, |_| {});
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), refused).await;
-            assert!(!reader.has(hash(model)).await.unwrap());
-        }
-        reader.shutdown().await.unwrap();
+        assert!(received(address.clone(), hash(&kept), SOON).await);
+        assert!(!received(address.clone(), hash(&deleted), REFUSED).await);
+        assert!(!received(address, hash(&edited), REFUSED).await);
     })
     .await
     .unwrap();
 
+    warnings.sort();
     assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(warnings[0].contains("Demo/Deleted"), "{warnings:?}");
-    assert!(warnings[0].contains("weights.bin"), "{warnings:?}");
-    assert!(warnings[1].contains("Demo/Edited"), "{warnings:?}");
+    assert!(warnings[0].starts_with("Not shared: Demo/Deleted is not in"));
+    assert!(warnings[1].starts_with("Not shared: Demo/Edited is damaged"));
     // Asking for this model alone still fails: there is nothing else to serve.
     let asked = client
         .seed(
@@ -299,6 +323,139 @@ async fn a_model_changed_by_hand_does_not_stop_the_others() {
         )
         .await;
     assert!(asked.is_err());
+}
+
+/// People keep a second copy to try changes. The installed one still goes out.
+#[tokio::test]
+async fn an_edited_copy_stops_a_model_only_when_the_store_has_the_same_bytes() {
+    let (home, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let client = Client::open(Paths::at(home.path()), true).unwrap();
+    let origin = Origin::new().await;
+    let id = origin.offer("Demo/Twice", "1", b"original weights").await;
+    let installed = origin.get(&client, id, None).await;
+    let copy = folder.path().join("copy");
+    let copied = origin.get(&client, id, Some(&copy)).await;
+    origin.node.shutdown().await.unwrap();
+    let hash = installed.manifest.files[0].hash;
+    let [installed, copied] = [installed, copied].map(|entry| entry.path.join("weights.bin"));
+    let replace = |file: &Path, bytes: &[u8]| {
+        std::fs::remove_file(file).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    };
+
+    // Most editors replace the file, so the store keeps its own.
+    replace(&copied, b"modified weights");
+    let warnings = while_serving(&client, async |address| {
+        assert!(received(address, hash, SOON).await);
+    });
+    assert_eq!(warnings.await.unwrap(), [""; 0]);
+
+    // The installed folder has a file of its own now, and the store's link changed in place:
+    // here, or next to the copy when that one is on another volume.
+    replace(&installed, b"original weights");
+    for links in [
+        home.path().join("data/node/exports"),
+        folder.path().join(".tornad-blobs"),
+    ] {
+        std::fs::create_dir_all(&links).unwrap();
+        let link = links.join(hash.to_string());
+        std::fs::write(&link, b"modified weights").unwrap();
+        let warnings = while_serving(&client, async |address| {
+            assert!(!received(address, hash, REFUSED).await);
+        });
+        let warnings = warnings.await.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("Not shared: Demo/Twice is damaged"));
+        std::fs::write(&link, b"original weights").unwrap();
+    }
+}
+
+/// Publish one model from a folder of this home, then install it here too.
+async fn publish(client: &mut Client, folder: &Path) -> Installed {
+    std::fs::create_dir_all(folder.join("Model")).unwrap();
+    std::fs::write(folder.join("Model/config.json"), b"{\"a\": 1}").unwrap();
+    let key = client.publisher_key("mine", true).unwrap();
+    client
+        .publish_directory("mine", &key, folder, Some("MIT"), |_| {})
+        .await
+        .unwrap();
+    let got = client.get("mine/Model", None, &[], None, |_| {}).await;
+    got.unwrap()
+}
+
+#[tokio::test]
+async fn a_publication_is_offered_unless_its_bytes_changed() {
+    let home = tempfile::tempdir().unwrap();
+    let mut client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
+    let model = publish(&mut client, &home.path().join("folder")).await;
+    // The installed copy is the same file as the published one.
+    std::fs::write(model.path.join("config.json"), b"{\"a\": 2}").unwrap();
+    let warnings = while_serving(&client, async |address| {
+        assert!(!received(address, model.id, REFUSED).await);
+    });
+    let warnings = warnings.await.unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("Not shared: mine/Model is damaged"));
+
+    // Without the installed copy, the publication is all there is, and it is enough.
+    std::fs::write(model.path.join("config.json"), b"{\"a\": 1}").unwrap();
+    std::fs::remove_dir_all(&model.path).unwrap();
+    let warnings = while_serving(&client, async |address| {
+        assert!(received(address, model.manifest.files[0].hash, SOON).await);
+    });
+    assert_eq!(warnings.await.unwrap(), [""; 0]);
+}
+
+#[tokio::test]
+async fn an_unplugged_drive_is_not_a_damaged_model() {
+    let home = tempfile::tempdir().unwrap();
+    let client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
+    let (drive, away) = (home.path().join("drive"), home.path().join("away"));
+    let origin = Origin::new().await;
+    let id = origin.offer("Demo/Model", "1", b"weights").await;
+    let copy = origin.get(&client, id, Some(&drive.join("model"))).await;
+    std::fs::rename(&drive, &away).unwrap();
+
+    let warnings = while_serving(&client, async |_| {}).await.unwrap();
+    let expected = format!(
+        "Not shared: Demo/Model is not in {}. Connect its drive",
+        copy.path.display()
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with(&expected), "{warnings:?}");
+
+    // A second copy is enough to share the model.
+    std::fs::rename(&away, &drive).unwrap();
+    origin
+        .get(&client, id, Some(&home.path().join("other")))
+        .await;
+    std::fs::rename(&drive, &away).unwrap();
+    let warnings = while_serving(&client, async |address| {
+        assert!(received(address, copy.manifest.files[0].hash, SOON).await);
+    });
+    assert_eq!(warnings.await.unwrap(), [""; 0]);
+    origin.node.shutdown().await.unwrap();
+}
+
+/// Nothing says that its bytes are wrong, so removing it would lose a good copy.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_model_without_access_is_not_a_damaged_model() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let client = Client::open(Paths::at(home.path()), true).unwrap();
+    let model = install(&client, "Demo/Closed", b"weights").await;
+    let closed = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(model.path.join("weights.bin"), closed).unwrap();
+
+    let warnings = while_serving(&client, async |_| {}).await.unwrap();
+    let expected = format!(
+        "Not shared: Demo/Closed in {} cannot be read (",
+        model.path.display()
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with(&expected), "{warnings:?}");
+    assert!(warnings[0].ends_with(')'), "{warnings:?}");
 }
 
 #[tokio::test]
@@ -320,43 +477,103 @@ async fn an_unreadable_saved_catalog_does_not_stop_sharing() {
         .publish_index("team", &secret, &[], &[mirror])
         .await
         .unwrap();
-    let snapshot = home
-        .path()
-        .join(format!("data/catalogs/{}.sqlite", signed.pointer.catalog));
+    let data = home.path().join("data");
+    let snapshot = data.join(format!("catalogs/{}.sqlite", signed.pointer.catalog));
     std::fs::remove_file(snapshot).unwrap();
 
     let warnings = while_serving(&client, async |address| {
-        let other = tempfile::tempdir().unwrap();
-        let reader = Node::open(other.path(), true).await.unwrap();
-        let hash = kept.manifest.files[0].hash;
-        reader.fetch(hash, &[address], 64, |_| {}).await.unwrap();
-        reader.shutdown().await.unwrap();
-    })
-    .await
-    .unwrap();
+        assert!(received(address, kept.manifest.files[0].hash, SOON).await);
+    });
+    let warnings = warnings.await.unwrap();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].starts_with("team:"), "{warnings:?}");
+    assert!(warnings[0].starts_with("team: saved catalog unreadable (filesystem error: "));
+    assert!(warnings[0].ends_with("; update this source"));
+    // What an update does once it has the bytes.
+    let update = || client.import_snapshot("team", &signed.packet, &signed.snapshot);
+    update().unwrap();
+
+    // An update cannot replace a broken packet, so the advice names the file.
+    let key = ContentId::from_bytes(tornad_core::public_key(&secret));
+    let packet = data.join("sources").join(format!("{key}.packet"));
+    std::fs::write(&packet, b"broken").unwrap();
+    let warnings = while_serving(&client, async |_| {}).await.unwrap();
+    let advice = format!("; delete {}, then update this source", packet.display());
+    assert!(warnings[0].ends_with(&advice), "{warnings:?}");
+    assert!(update().is_err());
+    std::fs::remove_file(packet).unwrap();
+    update().unwrap();
 }
 
 #[tokio::test]
-async fn a_damaged_installation_says_how_to_get_it_back() {
+async fn an_unreadable_catalog_of_this_home_says_that_its_models_are_not_shared() {
     let home = tempfile::tempdir().unwrap();
-    let client = Client::open(Paths::at(home.path()), true).unwrap();
-    let model = install(&client, "Demo/Model", b"weights").await;
-    std::fs::remove_dir_all(&model.path).unwrap();
-    let id = model.id.share_id();
-    let again = client.get(&id, None, &[], None, |_| {});
-    let reason = again.await.unwrap_err().to_string();
-    assert!(reason.starts_with("Demo/Model is damaged"), "{reason}");
+    let mut client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
+    publish(&mut client, &home.path().join("folder")).await;
+    std::fs::remove_dir_all(home.path().join("home/data/catalogs")).unwrap();
+    let warnings = while_serving(&client, async |_| {}).await.unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
-        reason.ends_with("Remove it, then download it again"),
-        "{reason}"
+        warnings[0].ends_with("what you publish there is not shared; publish again"),
+        "{warnings:?}"
     );
-    // The advice works.
+}
+
+/// What getting an installed model again says about it.
+async fn advice(client: &Client, id: ContentId, output: Option<&Path>) -> String {
+    let id = id.share_id();
+    let again = client.get(&id, None, &[], output, |_| {}).await;
+    again.unwrap_err().to_string()
+}
+
+#[tokio::test]
+async fn following_the_advice_repairs_an_installation() {
+    let home = tempfile::tempdir().unwrap();
+    let client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
+    let origin = Origin::new().await;
+    let id = origin.offer("Demo/Model", "1", b"weights").await;
+    let read = |model: &Installed| std::fs::read(model.path.join("weights.bin")).unwrap();
+
+    let model = origin.get(&client, id, None).await;
+    std::fs::remove_dir_all(&model.path).unwrap();
+    let missing = advice(&client, id, None).await;
+    assert!(missing.starts_with("Demo/Model is not in"), "{missing}");
+    assert!(missing.ends_with("remove it, then download it again"));
     client.remove("Demo/Model").await.unwrap();
-    let model = install(&client, "Demo/Model", b"weights").await;
-    assert_eq!(
-        std::fs::read(model.path.join("weights.bin")).unwrap(),
-        b"weights"
+    let model = origin.get(&client, id, None).await;
+    assert_eq!(read(&model), b"weights");
+
+    // Another version uses the same file, which `remove` keeps for it.
+    let next = origin.offer("Demo/Model", "2", b"weights").await;
+    origin.get(&client, next, None).await;
+    std::fs::write(model.path.join("weights.bin"), b"EDITED!").unwrap();
+    let edited = advice(&client, id, None).await;
+    assert!(edited.starts_with("Demo/Model is damaged ("), "{edited}");
+    assert!(edited.ends_with("). Remove it, then download it again"));
+    client.remove(&id.share_id()).await.unwrap();
+    assert_eq!(read(&origin.get(&client, id, None).await), b"weights");
+    client.remove(&next.share_id()).await.unwrap();
+    assert_eq!(read(&origin.get(&client, next, None).await), b"weights");
+
+    // `remove` keeps a folder chosen with -o.
+    let folder = home.path().join("chosen");
+    let id = origin.offer("Demo/Other", "1", b"others!").await;
+    let model = origin.get(&client, id, Some(&folder)).await;
+    std::fs::write(model.path.join("weights.bin"), b"EDITED!").unwrap();
+    let chosen = advice(&client, id, Some(&folder)).await;
+    let end = format!(
+        "Remove it, delete {}, then download it again",
+        folder.display()
     );
+    assert!(chosen.ends_with(&end), "{chosen}");
+    client.remove(&id.share_id()).await.unwrap();
+    // On another volume, the folder linked to an anchor that stays next to it.
+    let hash = model.manifest.files[0].hash.to_string();
+    let anchor = home.path().join(".tornad-blobs").join(hash);
+    std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
+    std::fs::write(&anchor, b"EDITED!").unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let model = origin.get(&client, id, Some(&folder)).await;
+    assert_eq!(read(&model), b"others!");
+    assert!(!anchor.exists());
+    origin.node.shutdown().await.unwrap();
 }

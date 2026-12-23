@@ -150,7 +150,9 @@ fn a_damaged_model_is_left_out_and_named_in_the_status() {
     assert_eq!(pod.ready().get("problems"), None);
 
     pod.ok(&["seed", "--stop"]);
-    fs::remove_dir_all(tiny["path"].as_str().unwrap()).unwrap();
+    let folder = std::path::Path::new(tiny["path"].as_str().unwrap());
+    let file = tiny["manifest"]["files"][0]["path"].as_str().unwrap();
+    fs::remove_file(folder.join(file)).unwrap();
     pod.ok(&["seed", "--background"]);
     let status = pod.ready();
     let problems = status["problems"].as_array().unwrap();

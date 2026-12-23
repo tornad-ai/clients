@@ -65,9 +65,11 @@ cache too, so model weights must be treated as immutable.
 For an output on another volume, iroh exports a second stable anchor under
 `<output-parent>/.tornad-blobs/` using its own copy/reflink fallback. The staging
 link is on that volume. This case necessarily retains one copy per volume;
-`remove` deletes the blobs and `exports/` anchors no remaining installation uses;
+`remove` deletes the blobs and `exports/` anchors no remaining installation uses, and
+those edited in the removed copy, which another download would only link again;
 iroh-blobs deletes only through garbage collection, so one run protects every other
-blob. Anchors on another volume stay with the user-owned output they serve. No manual fallback silently doubles same-volume storage.
+blob. Anchors on another volume stay with the user-owned output they serve, and are
+checked before another output uses them. No manual fallback silently doubles same-volume storage.
 
 Four blobs download concurrently. Each progress event names its file; events
 for that file follow `started`, monotonic `progress` or `cached`, then `finished`.

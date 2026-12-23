@@ -48,6 +48,8 @@ fn choose_sharing(installed: &[Installed], id: ContentId, requested: Option<bool
     })
 }
 
+/// Folder of the store's links on the volume of an installation that is not on its own volume.
+const ANCHORS: &str = ".tornad-blobs";
 // Multiple exports of the same model use one content-addressed cache.
 fn set_sharing(installed: &mut [Installed], id: ContentId, shared: bool) -> bool {
     let mut changed = false;
@@ -257,10 +259,15 @@ impl Client {
             let staging = tempfile::Builder::new()
                 .prefix(".tornad-")
                 .tempdir_in(parent)?;
+            let anchors = parent.join(ANCHORS);
             for file in &manifest.files {
                 let path = staging.path().join(&file.path);
-                node.export_on_volume(file.hash, &path, &parent.join(".tornad-blobs"))
-                    .await?;
+                // On another volume, an earlier folder links to the anchor and can have changed it.
+                let anchor = anchors.join(file.hash.to_string());
+                if edited(&anchor, file).await {
+                    std::fs::remove_file(&anchor)?;
+                }
+                node.export_on_volume(file.hash, &path, &anchors).await?;
                 // Bao already authenticated bytes in the store; only the declared size needs checking.
                 if std::fs::metadata(&path)?.len() != file.size {
                     return Err(Error::Invalid(format!("wrong file size: {}", file.path)));
@@ -405,6 +412,16 @@ impl Client {
             // shared from a local folder (push, mirror), which remove must not touch.
             doomed.retain(|hash| !node.join("exports").join(hash.to_string()).exists());
         }
+        // A file another model also uses stays, unless this copy was edited in place: the store
+        // links to the same bytes, so the next download would only bring them back.
+        for entry in &matched {
+            for file in &manifest.files {
+                if !doomed.contains(&file.hash) && edited(&entry.path.join(&file.path), file).await
+                {
+                    doomed.push(file.hash);
+                }
+            }
+        }
         doomed.sort();
         doomed.dedup();
         let before = fs4::available_space(&node).unwrap_or(0);
@@ -487,12 +504,20 @@ fn gigabytes(bytes: u64) -> String {
 /// Check the files of an installation. People can move or edit them, so say how to repair it.
 pub(crate) async fn check_installed(entry: &Installed) -> Result<(), Error> {
     let checked = verify_directory(&entry.path, &entry.manifest).await;
-    checked.map_err(|e| {
-        let name = &entry.manifest.name;
-        Error::Invalid(format!(
-            "{name} is damaged ({e}). Remove it, then download it again"
-        ))
-    })
+    checked.map_err(|e| Error::Invalid(repair(entry, &e)))
+}
+fn repair(entry: &Installed, e: &Error) -> String {
+    let (name, path) = (&entry.manifest.name, entry.path.display());
+    match e {
+        // Nothing says that the files are wrong, so never suggest a new download.
+        Error::Io(e) => format!("{name} in {path} cannot be read ({e})"),
+        _ if !entry.path.exists() => format!(
+            "{name} is not in {path}. Connect its drive or put it back. If it is gone, remove it, then download it again"
+        ),
+        _ if entry.managed => format!("{name} is damaged ({e}). Remove it, then download it again"),
+        // `remove` keeps a folder its owner chose, and a download never overwrites one.
+        _ => format!("{name} is damaged ({e}). Remove it, delete {path}, then download it again"),
+    }
 }
 async fn verify_directory(path: &Path, manifest: &Manifest) -> Result<(), Error> {
     for file in &manifest.files {
@@ -514,6 +539,28 @@ async fn verify_directory(path: &Path, manifest: &Manifest) -> Result<(), Error>
         verify_file(&cursor, file).await?;
     }
     Ok(())
+}
+impl Client {
+    /// Whether a file that the store can read for this installation has other bytes now.
+    /// It knows one link here, and one next to a folder on another volume.
+    pub(crate) async fn store_edited(&self, entry: &Installed) -> bool {
+        let links = [
+            Some(self.paths.node().join("exports")),
+            entry.path.parent().map(|parent| parent.join(ANCHORS)),
+        ];
+        for links in links.into_iter().flatten() {
+            for file in &entry.manifest.files {
+                if edited(&links.join(file.hash.to_string()), file).await {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+/// Whether the file is here with other bytes, and not only missing or out of reach.
+async fn edited(path: &Path, expected: &crate::ModelFile) -> bool {
+    matches!(verify_file(path, expected).await, Err(Error::Invalid(_)))
 }
 async fn verify_file(path: &Path, expected: &crate::ModelFile) -> Result<(), Error> {
     let mut file = tokio::fs::File::open(path).await?;

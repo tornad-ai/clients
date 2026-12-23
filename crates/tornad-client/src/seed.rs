@@ -35,7 +35,7 @@ impl Client {
         mut emit: impl FnMut(Event),
     ) -> Result<(), Error> {
         let installed = self.list()?;
-        let excluded: HashSet<_> = installed
+        let mut excluded: HashSet<_> = installed
             .iter()
             .filter(|e| e.shared == Some(false))
             .map(|e| e.id)
@@ -81,17 +81,24 @@ impl Client {
         .await?;
         let service = async {
             let mut allowed = SharedSet::default();
+            let (mut intact, mut left_out) = (Vec::new(), Vec::new());
             for entry in selected {
-                if let Err(e) = super::download::check_installed(&entry).await {
-                    if !selectors.is_empty() {
-                        return Err(e);
-                    }
+                match super::download::check_installed(&entry).await {
+                    Ok(()) => intact.push(entry),
+                    Err(e) if !selectors.is_empty() => return Err(e),
                     // One damaged model must not stop the others.
-                    emit(Event::Warning {
-                        message: format!("Not shared: {e}"),
-                    });
-                    continue;
+                    Err(e) => {
+                        // The store often links to the same files. When they changed there too,
+                        // no other copy, mirror or publication can offer them.
+                        if self.store_edited(&entry).await {
+                            excluded.insert(entry.id);
+                        }
+                        left_out.push((entry.id, e));
+                    }
                 }
+            }
+            intact.retain(|entry| !excluded.contains(&entry.id));
+            for entry in intact {
                 node.import_bytes(&entry.manifest.bytes()?).await?;
                 for file in &entry.manifest.files {
                     // check_installed checked mutable exports. Keep the stable reference
@@ -116,11 +123,9 @@ impl Client {
             let mut targets = Vec::new();
             for source in self.sources().into_iter().filter(|s| s.enabled) {
                 let saved = self.import_catalog(&node, &source).await;
-                let saved = saved.unwrap_or_else(|_| {
-                    // An update downloads it again. The models stay shared meanwhile.
-                    let name = &source.name;
+                let saved = saved.unwrap_or_else(|e| {
                     emit(Event::Warning {
-                        message: format!("{name}: saved catalog unreadable; update this source"),
+                        message: self.catalog_problem(&source, &e),
                     });
                     None
                 });
@@ -151,6 +156,14 @@ impl Client {
                         &catalog,
                         &allowed.versions,
                     ));
+                }
+            }
+            // A damaged folder matters only when nothing else here holds the model.
+            for (id, e) in &left_out {
+                if !allowed.versions.contains(id) {
+                    emit(Event::Warning {
+                        message: format!("Not shared: {e}"),
+                    });
                 }
             }
             node.share(allowed.hashes)?;
@@ -209,6 +222,23 @@ impl Client {
         Ok(())
     }
 
+    /// What an unreadable catalog stops, and how to get it back. Models installed from it stay
+    /// shared: only a publication needs the catalog that lists it.
+    fn catalog_problem(&self, source: &Source, e: &Error) -> String {
+        let (name, packet) = (&source.name, self.paths.packet(source));
+        let (effect, repair) = if packet.with_extension("preview").exists() {
+            (", so what you publish there is not shared", "publish again")
+        } else {
+            ("", "update this source")
+        };
+        // Both read the saved packet first, to refuse an older catalog.
+        let first = match self.saved_pointer(source) {
+            Ok(_) => String::new(),
+            Err(_) => format!("delete {}, then ", packet.display()),
+        };
+        format!("{name}: saved catalog unreadable ({e}){effect}; {first}{repair}")
+    }
+
     /// Put the saved snapshot of `source`, if any, in the store and list its versions.
     async fn import_catalog(
         &self,
@@ -222,6 +252,8 @@ impl Client {
             .paths
             .snapshots()
             .join(format!("{}.sqlite", pointer.catalog));
+        // The store's own error for a missing file names nothing.
+        std::fs::metadata(&snapshot)?;
         node.import_file(&snapshot, pointer.catalog).await?;
         let entries = tornad_catalog::Catalog::open(&snapshot)?.entries()?;
         Ok(Some((pointer, entries)))
