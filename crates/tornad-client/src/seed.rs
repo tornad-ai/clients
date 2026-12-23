@@ -87,14 +87,17 @@ impl Client {
         let check = async {
             let (mut intact, mut damaged, mut edited) = (Vec::new(), Vec::new(), Vec::new());
             for entry in selected {
-                match super::download::check_installed(&entry, &installed).await {
-                    Ok(()) => intact.push(entry),
+                let damage = match self.check_installed(&entry, &installed).await {
                     Err(e) if !selectors.is_empty() => return Err(e),
+                    checked => checked.err(),
+                };
+                // The store can link to another file than the installed one, when someone
+                // changed it and then put the original back.
+                edited.extend(self.edited(&entry.manifest, None).await);
+                match damage {
+                    None => intact.push(entry),
                     // One damaged model must not stop the others.
-                    Err(e) => {
-                        edited.extend(self.edited(&entry.manifest, None).await);
-                        damaged.push((entry.id, e));
-                    }
+                    Some(e) => damaged.push((entry.id, e)),
                 }
             }
             Ok((intact, damaged, edited))

@@ -94,7 +94,12 @@ for that file follow `started`, monotonic `progress` or `cached`, then `finished
 only after all exports pass size checks. Fresh verified exports are not rehashed.
 Reusing an existing user-visible installation still hashes it: this catches
 same-size in-place edits since the preceding command. Seeding also validates
-user-visible files before serving them.
+user-visible files before serving them. Studio restarts sharing after every
+change, so an open client reads a file again only if it has changed since it
+last matched. It knows the file by its identity and the date of its last change.
+On Windows, and on a FAT or exFAT drive, a program can put the old date back:
+that edit is found at the next launch. Until then peers reject its bytes,
+because they check every block.
 
 Third-party logs default to `error`, tornad diagnostics to `warn`; `-v` enables
 third-party `info`/`warn` diagnostics and `-vv` enables `debug`.

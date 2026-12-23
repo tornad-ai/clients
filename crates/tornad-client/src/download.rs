@@ -1,12 +1,13 @@
 use crate::{Client, ContentId, Error, Event, Manifest, ModelFile, ModelRef};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     future::Future,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 use tornad_catalog::atomic_write;
-use tornad_net::{Node, check_space, hash_file};
+use tornad_net::{FileState, Node, check_space, file_state, hash_file};
 
 /// One completed model installation. Registry entries never include partial downloads.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,20 +191,9 @@ impl Client {
             .position(|e| e.id == id && destination.as_ref().is_none_or(|path| path == &e.path))
         {
             let entry = &installed[index];
-            let check = async {
-                match check_installed(entry, &installed).await {
-                    Err(e) => Err((e, self.edited(&entry.manifest, None).await)),
-                    Ok(()) => Ok(()),
-                }
-            };
-            let checked = tokio::select! {
-                checked = check => checked,
+            tokio::select! {
+                checked = self.check_installed(entry, &installed) => checked?,
                 () = &mut until => return Err(Error::Cancelled),
-            };
-            if let Err((e, edited)) = checked {
-                // The store must not keep the changed file once the original is back.
-                Node::forget_links(&self.paths.node(), &edited).await?;
-                return Err(e);
             }
             if set_sharing(&mut installed, id, shared) {
                 self.save_installed(&installed)?;
@@ -512,14 +502,10 @@ pub struct Removed {
     /// Bytes the disk gained, as the volume reports it.
     pub freed: u64,
 }
-/// Check the files of an installation. People can move or edit them, so say how to repair it.
-pub(crate) async fn check_installed(
-    entry: &Installed,
-    installed: &[Installed],
-) -> Result<(), Error> {
-    let checked = verify_directory(&entry.path, &entry.manifest).await;
-    checked.map_err(|e| Error::Invalid(repair(entry, installed, &e)))
-}
+/// Files this client has read and found right, each as it was then. Studio keeps one client
+/// open and restarts sharing after every change. Reading the whole library again would stop
+/// sharing for about a second per gigabyte each time.
+pub(crate) type Proven = std::sync::Mutex<HashSet<(ContentId, FileState)>>;
 fn repair(entry: &Installed, installed: &[Installed], e: &Error) -> String {
     let label = |entry: &Installed| format!("{}@{}", entry.manifest.name, entry.manifest.version);
     let (name, path) = (&entry.manifest.name, entry.path.display());
@@ -554,7 +540,7 @@ fn repair(entry: &Installed, installed: &[Installed], e: &Error) -> String {
         "{name} is {problem}. {fix}, then restart sharing. If someone else shares it, you can also remove it and download it again{place}"
     )
 }
-async fn verify_directory(path: &Path, manifest: &Manifest) -> Result<(), Error> {
+async fn verify_directory(path: &Path, manifest: &Manifest, proven: &Proven) -> Result<(), Error> {
     for file in &manifest.files {
         let mut cursor = path.to_path_buf();
         for part in file.path.split('/') {
@@ -571,11 +557,20 @@ async fn verify_directory(path: &Path, manifest: &Manifest) -> Result<(), Error>
                 ));
             }
         }
-        verify_file(&cursor, file).await?;
+        verify_file(&cursor, file, proven).await?;
     }
     Ok(())
 }
 impl Client {
+    /// Check the files of an installation. People can move or edit them, so say how to repair it.
+    pub(crate) async fn check_installed(
+        &self,
+        entry: &Installed,
+        installed: &[Installed],
+    ) -> Result<(), Error> {
+        let checked = verify_directory(&entry.path, &entry.manifest, &self.proven).await;
+        checked.map_err(|e| Error::Invalid(repair(entry, installed, &e)))
+    }
     /// The files of a model that the store has, but with other bytes now. It links to the
     /// installed and published files, which people can change in place. `since` skips those
     /// with an earlier date: a publication can take minutes to read.
@@ -593,20 +588,29 @@ impl Client {
                 continue;
             }
             // A link that is missing or out of reach says nothing about the bytes.
-            if let Err(Error::Invalid(_)) = verify_file(&link, file).await {
+            if let Err(Error::Invalid(_)) = verify_file(&link, file, &self.proven).await {
                 edited.push(file.clone());
             }
         }
         edited
     }
 }
-async fn verify_file(path: &Path, expected: &ModelFile) -> Result<(), Error> {
+async fn verify_file(path: &Path, expected: &ModelFile, proven: &Proven) -> Result<(), Error> {
     let file = tokio::fs::File::open(path).await?;
-    if file.metadata().await?.len() != expected.size {
+    let metadata = file.metadata().await?;
+    if metadata.len() != expected.size {
         return Err(Error::Invalid(format!(
             "wrong file size: {}",
             path.display()
         )));
+    }
+    // Taken before the bytes are read, which can take minutes: a change made meanwhile shows
+    // next time.
+    let state = file_state(&metadata).map(|state| (expected.hash, state));
+    if let Some(state) = &state
+        && proven.lock().is_ok_and(|proven| proven.contains(state))
+    {
+        return Ok(());
     }
     if hash_file(file).await? != expected.hash {
         return Err(Error::Invalid(format!(
@@ -614,5 +618,50 @@ async fn verify_file(path: &Path, expected: &ModelFile) -> Result<(), Error> {
             path.display()
         )));
     }
+    if let Some(state) = state
+        && let Ok(mut proven) = proven.lock()
+    {
+        proven.insert(state);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_file_is_read_again_only_after_a_change() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("weights.bin");
+        let now = || file_state(&std::fs::metadata(&path).unwrap()).unwrap();
+        let expected = |bytes: &[u8]| ModelFile {
+            path: "weights.bin".into(),
+            size: bytes.len() as u64,
+            hash: ContentId::of(bytes),
+        };
+        let (original, modified) = (expected(b"original"), expected(b"modified"));
+        let proven = Proven::default();
+        std::fs::write(&path, b"original").unwrap();
+        verify_file(&path, &original, &proven).await.unwrap();
+        assert!(proven.lock().unwrap().contains(&(original.hash, now())));
+        // The proof is for these bytes only. Another version can expect others here.
+        let other = verify_file(&path, &modified, &proven).await;
+        assert!(matches!(other, Err(Error::Invalid(_))));
+
+        // The clock of a filesystem moves in steps of some milliseconds.
+        let before = now();
+        for _ in 0..1_000 {
+            std::fs::write(&path, b"modified").unwrap();
+            if now() != before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let edited = verify_file(&path, &original, &proven).await;
+        assert!(matches!(edited, Err(Error::Invalid(_))));
+        // Nothing reads a proven file, so nothing sees that this proof is wrong.
+        proven.lock().unwrap().insert((original.hash, now()));
+        verify_file(&path, &original, &proven).await.unwrap();
+    }
 }

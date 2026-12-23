@@ -990,3 +990,26 @@ async fn a_copy_from_another_volume_never_fills_the_disk() {
     assert!(refused.starts_with("not enough disk space: it needs "));
     node.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_client_that_stays_open_still_notices_an_edit() {
+    let home = tempfile::tempdir().unwrap();
+    let client = Client::open(Paths::at(home.path()), true).unwrap();
+    let model = install(&client, "Demo/Model", &weights(1)).await;
+    let (path, file) = (model.path.join("weights.bin"), &model.manifest.files[0]);
+    assert_shared(&client, file).await;
+    std::fs::write(&path, weights(2)).unwrap();
+    let warnings = while_serving(&client, async |_| {}).await.unwrap();
+    assert!(
+        warnings[0].contains("Demo/Model is damaged"),
+        "{warnings:?}"
+    );
+    replace(&path, &weights(1));
+    assert_shared(&client, file).await;
+    // Nobody shares between this change and its repair. The store still links to the change.
+    std::fs::write(&path, weights(2)).unwrap();
+    // Windows dates files in steps of 16 ms, and gives the new file the age of the old one.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    replace(&path, &weights(1));
+    assert_shared(&client, file).await;
+}
