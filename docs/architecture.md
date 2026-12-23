@@ -100,11 +100,12 @@ volume has its own copy in the store, so the first start reads twice as much.
 
 Studio restarts sharing after every change, so an open client reads a file again
 only if it has changed since it last matched. It knows the file by its volume,
-its number there and the date of its last change. Two kinds of edit show later.
-On Windows, and on a FAT or exFAT drive, a program can put the old date back:
-that edit is found at the next launch. On macOS, an edit through a memory map
-shows once the program flushes or closes the map. Until then peers reject the
-bytes, because they check every block.
+its number there and the date of its last change. Some edits show later, at the
+latest at the next launch. One is by a program that puts the old date back, on
+Windows and on a FAT or exFAT drive. Another is by a program that keeps the file
+open or writes through a memory map: the date can move only once it closes the
+file, and on some drives not at all. Until then peers reject the bytes, because
+they check every block.
 
 Third-party logs default to `error`, tornad diagnostics to `warn`; `-v` enables
 third-party `info`/`warn` diagnostics and `-vv` enables `debug`.

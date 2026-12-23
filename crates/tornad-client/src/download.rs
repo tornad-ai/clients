@@ -699,13 +699,22 @@ mod tests {
         let path = folder.path().join("weights.bin");
         let bytes = vec![7; 8 << 20];
         std::fs::write(&path, &bytes).unwrap();
+        // So that the edit has another date. Windows dates files in steps of 16 ms.
+        tokio::time::sleep(Duration::from_millis(30)).await;
         let (original, proven) = (expected(&bytes), Proven::default());
-        let edit = async {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            let mut file = std::fs::File::options().write(true).open(&path).unwrap();
-            std::io::Write::write_all(&mut file, b"edited").unwrap();
-        };
-        let _ = tokio::join!(verify_file(&path, &original, &proven), edit);
+        let mut reading = std::pin::pin!(verify_file(&path, &original, &proven));
+        let mut steps = 0;
+        let read = std::future::poll_fn(|cx| {
+            steps += 1;
+            // A step reads one megabyte: the first bytes are read, the last ones are not.
+            if steps == 6 {
+                let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+                std::io::Write::write_all(&mut file, b"edited").unwrap();
+            }
+            reading.as_mut().poll(cx)
+        });
+        read.await.unwrap();
+        assert!(steps > 6, "{steps}");
         let edited = verify_file(&path, &original, &proven).await;
         assert!(matches!(edited, Err(Error::Invalid(_))));
     }

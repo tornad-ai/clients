@@ -36,5 +36,5 @@ tempfile.workspace = true
 tornad-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# Already in the tree. The standard library cannot tell two files apart there.
+# The standard library cannot tell two files apart there.
 winapi-util = "0.1"

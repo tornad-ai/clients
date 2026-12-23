@@ -53,6 +53,11 @@ pub fn file_state(file: &std::fs::File) -> Option<FileState> {
     ))
 }
 
+/// Whether two open files are one. False if the system cannot say.
+pub(crate) fn same(one: &std::fs::File, other: &std::fs::File) -> bool {
+    file_state(one).is_some_and(|state| file_state(other) == Some(state))
+}
+
 /// The hash of the rest of a file.
 pub async fn hash_file(file: std::fs::File) -> io::Result<ContentId> {
     let mut file = File::from_std(file);
