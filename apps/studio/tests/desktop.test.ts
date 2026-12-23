@@ -101,7 +101,7 @@ test('model details hide legacy mirror boilerplate without editing the signed ma
   manifest.upstream = { repo: manifest.name, revision: manifest.version };
   vi.mocked(api.search).mockResolvedValue([model]);
   render(App);
-  await click('Open team/Sketch');
+  await click(/^Sketch team/);
   expect(await screen.findByText('sample.json')).toBeTruthy();
   expect(screen.queryByText(text)).toBeNull();
   expect(manifest.description).toBe(text);
@@ -116,13 +116,13 @@ test('a late source lookup cannot replace the next catalog', async () => {
   render(App);
   await click('second');
   await click('first');
-  expect(await button('Open team/Sketch')).toBeTruthy();
+  expect(await button(/^Sketch team/)).toBeTruthy();
   finish([hit('second', second.id, 'team/Stale')]);
   await pending;
   await waitFor(() =>
     expect(screen.getByRole('heading', { name: 'first' })).toBeTruthy(),
   );
-  expect(screen.queryByRole('button', { name: 'Open team/Stale' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Stale team/ })).toBeNull();
 });
 
 test('a filter miss is distinct from an empty source and can be cleared', async () => {
@@ -134,7 +134,7 @@ test('a filter miss is distinct from an empty source and can be cleared', async 
   );
   expect(await screen.findByText('No matching models')).toBeTruthy();
   await click('Clear filters');
-  await click('Open team/Sketch');
+  await click(/^Sketch team/);
   await click('Back to Discover');
   expect(await button('Get team/Sketch')).toBeTruthy();
 });
@@ -272,7 +272,7 @@ test('a click on model metadata opens its own row and leaves Get independent', a
   const other = hit('first', second.id, 'team/Other');
   vi.mocked(api.search).mockResolvedValue([first, other]);
   render(App);
-  const target = await button('Open team/Other');
+  const target = await button(/^Other team/);
   const row = target.closest('tr')!;
   await fireEvent.click(row.querySelector('td:nth-child(2) span')!);
   expect(await screen.findByRole('heading', { name: /Other/ })).toBeTruthy();
