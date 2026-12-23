@@ -54,4 +54,9 @@
     color: var(--tn-muted);
     font-size: 13px;
   }
+  /* Muted text is too light on the hairline color. */
+  a[aria-current] .count,
+  a:hover .count {
+    color: inherit;
+  }
 </style>
