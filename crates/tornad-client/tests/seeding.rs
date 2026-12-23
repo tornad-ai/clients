@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Seed lifecycle and frontend cancellation using real loopback transfers.
-use std::{future::Future, path::Path};
+use std::{future::Future, path::Path, time::Duration};
 use tornad_client::{
     Client, ContentId, Entry, Event, Installed, Manifest, MirrorLine, ModelFile, Paths, Source,
 };
@@ -8,7 +8,7 @@ use tornad_net::Node;
 
 #[tokio::test]
 async fn installed_models_can_be_reseeded_and_cancelled_cleanly() {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let origin_home = tempfile::tempdir().unwrap();
         let client_home = tempfile::tempdir().unwrap();
         let receiver_home = tempfile::tempdir().unwrap();
@@ -200,10 +200,25 @@ async fn cancelled_start_never_announces_and_releases_the_store() {
         })
         .await
         .unwrap();
-    let node = Node::open(&home.path().join("data/node"), true)
-        .await
-        .unwrap();
-    node.shutdown().await.unwrap();
+    // Opening a store that is still in use would wait.
+    let released = async || {
+        let root = home.path().join("data/node");
+        let node = tokio::time::timeout(Duration::from_secs(SOON), Node::open(&root, true));
+        node.await.unwrap().unwrap().shutdown().await.unwrap();
+    };
+    released().await;
+
+    // The same for a download that still waits for the manifest.
+    let origin = Origin::new().await;
+    let from = [origin.node.address().unwrap()];
+    origin.node.shutdown().await.unwrap();
+    let (id, stop) = (
+        ContentId::of(b"unknown").share_id(),
+        tokio::task::yield_now(),
+    );
+    let stopped = client.get_until(&id, None, &from, None, stop, |_| {}).await;
+    assert!(matches!(stopped, Err(tornad_client::Error::Cancelled)));
+    released().await;
 }
 
 /// A throwaway peer that offers one-file models.
@@ -261,7 +276,7 @@ async fn received(address: String, id: ContentId, seconds: u64) -> bool {
     let reader = Node::open(home.path(), true).await.unwrap();
     let from = [address];
     let asked = reader.fetch(id, &from, 1 << 20, |_| {});
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(seconds), asked).await;
+    let _ = tokio::time::timeout(Duration::from_secs(seconds), asked).await;
     let has = reader.has(id).await.unwrap();
     reader.shutdown().await.unwrap();
     has
@@ -351,7 +366,7 @@ async fn a_model_changed_by_hand_does_not_stop_the_others() {
     // Asking for this model alone still fails: there is nothing else to serve.
     let named = ["Demo/Edited".to_string()];
     let asked = client.seed(&named, None, std::future::pending(), |_| {});
-    let asked = tokio::time::timeout(std::time::Duration::from_secs(SOON), asked).await;
+    let asked = tokio::time::timeout(Duration::from_secs(SOON), asked).await;
     assert!(asked.unwrap().is_err());
 
     // Stop also works while the files are read.
@@ -454,7 +469,7 @@ async fn a_publication_changed_in_place_must_be_published_again() {
     publish(&mut client, &folder, b"{}").await;
     let changed = [b"GGUF".to_vec(), weights(2)].concat();
     // Filesystems count in steps of some milliseconds.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     std::fs::write(folder.join("Model/weights.gguf"), &changed).unwrap();
     let warnings = while_serving(&client, async |address| {
         let published = ContentId::of(&original());
