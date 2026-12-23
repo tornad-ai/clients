@@ -249,7 +249,7 @@ impl Client {
     /// shared: only a publication needs the catalog that lists it.
     pub(crate) fn catalog_problem(&self, source: &Source, e: &Error) -> String {
         let (name, packet) = (&source.name, self.paths.packet(source));
-        let (effect, repair) = if packet.with_extension("preview").exists() {
+        let (effect, repair) = if self.publishes(source) {
             (", so what you publish there is not shared", "publish again")
         } else {
             ("", "update this source")
@@ -268,6 +268,10 @@ impl Client {
         source: &Source,
     ) -> Result<Option<(Pointer, PathBuf, Vec<Entry>)>, Error> {
         let Some(pointer) = self.saved_pointer(source)? else {
+            if self.publishes(source) {
+                let packet = self.paths.packet(source);
+                return Err(Error::Invalid(format!("missing {}", packet.display())));
+            }
             return Ok(None);
         };
         let snapshot = self

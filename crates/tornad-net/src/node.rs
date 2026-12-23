@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::io::AsyncReadExt;
-use tornad_core::ContentId;
+use tornad_core::{ContentId, ModelFile};
 
 /// Time without new verified bytes that a fetch tolerates.
 #[derive(Clone, Copy)]
@@ -281,6 +281,7 @@ impl Node {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                 // Cross-volume retention necessarily owns a separate payload on this volume.
+                file::check_space(&self.exports, std::fs::metadata(path)?.len())?;
                 self.import_file(path, expected).await?;
                 return self.export_anchor(expected, &anchor).await;
             }
@@ -570,13 +571,18 @@ impl Node {
     /// Returns the links that could not be deleted. Only [`Self::retain_file`] replaces them.
     pub async fn forget_links(
         root: &Path,
-        ids: &[ContentId],
+        files: &[ModelFile],
     ) -> Result<Vec<(PathBuf, std::io::Error)>, Error> {
         let store = PathOptions::new(&root.join("blobs"));
-        let own = |id: &ContentId| store.data_path(&Hash::from_bytes(id.bytes())).exists();
-        let linked: Vec<_> = ids.iter().copied().filter(|id| !own(id)).collect();
+        // A stopped download can leave the start of the file there.
+        let own = |file: &ModelFile| {
+            let data = store.data_path(&Hash::from_bytes(file.hash.bytes()));
+            std::fs::metadata(data).is_ok_and(|data| data.len() == file.size)
+        };
+        let linked: Vec<_> = files.iter().filter(|f| !own(f)).map(|f| f.hash).collect();
         Self::collect(root, &linked).await?;
-        Ok(unlink(root, ids))
+        let links: Vec<_> = files.iter().map(|f| f.hash).collect();
+        Ok(unlink(root, &links))
     }
     /// iroh-blobs deletes only through garbage collection, so one collection runs with every
     /// other blob protected.
@@ -761,22 +767,36 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("node");
         let link = |id: ContentId| root.join("exports").join(id.to_string());
-        let [own, linked] = [1, 2].map(|byte| vec![byte; 64 * 1024]);
+        let store = PathOptions::new(&root.join("blobs"));
+        let [own, linked, partial] = [1, 2, 3].map(|byte| vec![byte; 64 * 1024]);
         let node = Node::open(&root, true).await.unwrap();
         let own = node.import_bytes(&own).await.unwrap();
-        let path = home.path().join("file");
-        std::fs::write(&path, &linked).unwrap();
-        let linked = ContentId::of(&linked);
-        node.retain_file(&path, linked).await.unwrap();
+        let [linked, partial] = [linked, partial].map(|bytes| {
+            let id = ContentId::of(&bytes);
+            let path = home.path().join(id.to_string());
+            std::fs::write(&path, &bytes).unwrap();
+            (path, id)
+        });
+        for (path, id) in [&linked, &partial] {
+            node.retain_file(path, *id).await.unwrap();
+        }
         node.shutdown().await.unwrap();
 
+        // The store does not delete this when the file then arrives through a link.
+        let left = store.data_path(&Hash::from_bytes(partial.1.bytes()));
+        std::fs::write(left, [3; 1024]).unwrap();
         std::fs::write(link(own), b"changed").unwrap();
-        let ids = [own, linked];
-        assert!(Node::forget_links(&root, &ids).await.unwrap().is_empty());
-        assert!(!ids.into_iter().any(|id| link(id).exists()));
+        let files = [own, linked.1, partial.1].map(|hash| ModelFile {
+            path: "weights.bin".into(),
+            size: 64 * 1024,
+            hash,
+        });
+        assert!(Node::forget_links(&root, &files).await.unwrap().is_empty());
+        assert!(!files.iter().any(|file| link(file.hash).exists()));
         let node = Node::open(&root, true).await.unwrap();
         assert!(node.has(own).await.unwrap());
-        assert!(!node.has(linked).await.unwrap());
+        assert!(!node.has(linked.1).await.unwrap());
+        assert!(!node.has(partial.1).await.unwrap());
         node.shutdown().await.unwrap();
 
         // Nothing can delete the empty blob, which a model can have.

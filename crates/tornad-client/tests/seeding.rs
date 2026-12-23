@@ -467,9 +467,15 @@ async fn a_publication_changed_in_place_must_be_published_again() {
     let mut client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
     let folder = home.path().join("folder");
     publish(&mut client, &folder, b"{}").await;
-    let changed = [b"GGUF".to_vec(), weights(2)].concat();
     // Filesystems count in steps of some milliseconds.
     tokio::time::sleep(Duration::from_millis(50)).await;
+    // The store has its own copy of a small file.
+    std::fs::write(folder.join("Model/config.json"), b"{\"a\": 1}").unwrap();
+    let warnings = while_serving(&client, async |address| {
+        assert!(received(address, ContentId::of(b"{}"), SOON).await);
+    });
+    assert_eq!(warnings.await.unwrap(), [""; 0]);
+    let changed = [b"GGUF".to_vec(), weights(2)].concat();
     std::fs::write(folder.join("Model/weights.gguf"), &changed).unwrap();
     let warnings = while_serving(&client, async |address| {
         let published = ContentId::of(&original());
@@ -512,25 +518,25 @@ async fn removing_a_damaged_release_keeps_what_this_home_publishes() {
 
 /// Its files stay stored for the publication only if it may offer them.
 #[tokio::test]
-async fn removing_a_private_release_does_not_share_it() {
+async fn a_publication_does_not_share_a_private_release() {
     let home = tempfile::tempdir().unwrap();
     let mut client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
     publish(&mut client, &home.path().join("folder"), b"{}").await;
     let model = get_mine(&client).await;
     client.set_model_sharing(model.id, false).unwrap();
+    let mut ids = vec![model.id];
+    ids.extend(model.manifest.files.iter().map(|file| file.hash));
+    let refused = async || {
+        let run = while_serving(&client, async |address| {
+            for id in &ids {
+                assert!(!received(address.clone(), *id, REFUSED).await);
+            }
+        });
+        run.await.unwrap()
+    };
+    assert_eq!(refused().await, [""; 0]);
     client.remove("mine/Model").await.unwrap();
-    let warnings = while_serving(&client, async |address| {
-        for id in model
-            .manifest
-            .files
-            .iter()
-            .map(|f| f.hash)
-            .chain([model.id])
-        {
-            assert!(!received(address.clone(), id, REFUSED).await);
-        }
-    });
-    let warnings = warnings.await.unwrap();
+    let warnings = refused().await;
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].ends_with("is unavailable, skipping release"));
 }
@@ -701,6 +707,14 @@ async fn a_link_that_cannot_be_deleted_stops_only_its_model() {
     let damaged = shared().await;
     replace(&path, &weights(1));
     let stuck = shared().await;
+    let named = ["Demo/One".to_string()];
+    let named = client.seed(&named, None, std::future::pending(), |_| {});
+    let named = tokio::time::timeout(Duration::from_secs(SOON), named).await;
+    let origin = Origin::new().await;
+    let next = origin.offer("Demo/One", "2", &weights(1)).await.share_id();
+    let from = [origin.node.address().unwrap()];
+    let next = client.get(&next, None, &from, None, |_| {}).await;
+    origin.node.shutdown().await.unwrap();
     lock(0o755);
     assert_eq!(damaged.len(), 1, "{damaged:?}");
     assert!(damaged[0].starts_with("Not shared: Demo/One is damaged"));
@@ -711,6 +725,9 @@ async fn a_link_that_cannot_be_deleted_stops_only_its_model() {
     );
     assert_eq!(stuck.len(), 1, "{stuck:?}");
     assert!(stuck[0].starts_with(&expected), "{stuck:?}");
+    assert!(named.unwrap().is_err());
+    let next = next.unwrap_err().to_string();
+    assert!(next.starts_with("cannot replace "), "{next}");
     assert_shared(&client, file).await;
 }
 
@@ -768,21 +785,39 @@ async fn an_unreadable_catalog_of_this_home_says_that_its_models_are_not_shared(
     let folder = home.path().join("folder");
     publish(&mut client, &folder, b"{}").await;
     let model = get_mine(&client).await;
-    std::fs::remove_dir_all(home.path().join("home/data/catalogs")).unwrap();
-    let warnings = while_serving(&client, async |_| {}).await.unwrap();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(
-        warnings[0].ends_with("what you publish there is not shared; publish again"),
-        "{warnings:?}"
-    );
-    // Nothing says which files to keep, and these can be the last ones.
-    let refused = client.remove("mine/Model").await.unwrap_err().to_string();
-    let expected = format!("{}, then remove the model", warnings[0]);
-    assert_eq!(refused, expected);
-    assert!(model.path.join("weights.gguf").exists());
-    publish(&mut client, &folder, b"{}").await;
+    let source = client.sources().into_iter().find(|s| s.name == "mine");
+    let data = home.path().join("home/data");
+    let packet = data.join(format!("sources/{}.packet", source.unwrap().public_key));
+    for lost in [data.join("catalogs"), packet.clone()] {
+        if lost.is_dir() {
+            std::fs::remove_dir_all(lost).unwrap();
+        } else {
+            std::fs::remove_file(lost).unwrap();
+        }
+        let warnings = while_serving(&client, async |_| {}).await.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].ends_with("what you publish there is not shared; publish again"),
+            "{warnings:?}"
+        );
+        // Nothing says which files to keep, and these can be the last ones.
+        let refused = client.remove("mine/Model").await.unwrap_err().to_string();
+        let expected = format!("{}, then remove the model. ", warnings[0]);
+        assert!(refused.starts_with(&expected), "{refused}");
+        assert!(model.path.join("weights.gguf").exists());
+        publish(&mut client, &folder, b"{}").await;
+    }
     client.remove("mine/Model").await.unwrap();
     assert_shared(&client, &model.manifest.files[1]).await;
+
+    // Without the folder or the key, nobody can publish again.
+    install(&client, "Demo/Other", b"weights").await;
+    std::fs::remove_file(packet).unwrap();
+    let refused = client.remove("Demo/Other").await.unwrap_err().to_string();
+    let advice = "If you no longer publish there, run tornad source remove mine first";
+    assert!(refused.ends_with(advice), "{refused}");
+    client.remove_source("mine").unwrap();
+    client.remove("Demo/Other").await.unwrap();
 }
 
 /// What getting an installed model again says about it.
@@ -936,4 +971,22 @@ async fn the_store_does_not_depend_on_a_copy_on_another_volume() {
     origin.node.shutdown().await.unwrap();
     drop(drive);
     assert_shared(&client, file).await;
+}
+
+#[tokio::test]
+async fn a_copy_from_another_volume_never_fills_the_disk() {
+    let Some(drive) = other_volume() else { return };
+    let path = drive.path().join("weights.bin");
+    // It takes no room there. Some drives cannot have such a file.
+    let file = std::fs::File::create(&path).unwrap();
+    if file.set_len(1 << 45).is_err() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let node = Node::open(home.path(), true).await.unwrap();
+    let copy = node.retain_file(&path, ContentId::of(b"weights"));
+    let copy = tokio::time::timeout(Duration::from_secs(5), copy).await;
+    let refused = copy.unwrap().unwrap_err().to_string();
+    assert!(refused.starts_with("not enough disk space: it needs "));
+    node.shutdown().await.unwrap();
 }

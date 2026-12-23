@@ -7,6 +7,21 @@ use tokio::{
 use tornad_core::ContentId;
 
 const STEP: usize = 1024 * 1024;
+/// Free space that a download or a copy leaves, so that the system keeps room to work.
+const SPARE: u64 = 1_000_000_000;
+
+/// Refuse to fill the volume of `folder`.
+pub fn check_space(folder: &Path, needed: u64) -> Result<(), crate::Error> {
+    let free = fs4::available_space(folder)?;
+    if needed.saturating_add(SPARE) <= free {
+        return Ok(());
+    }
+    let [needed, free, spare] =
+        [needed, free, SPARE].map(|bytes| format!("{:.1} GB", bytes as f64 / 1e9));
+    Err(crate::Error::Invalid(format!(
+        "not enough disk space: it needs {needed}, {free} is free and {spare} stays spare"
+    )))
+}
 
 /// Which file it is, and when it last changed. All links to a file have the same.
 #[cfg(unix)]

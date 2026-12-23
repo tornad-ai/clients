@@ -1,4 +1,4 @@
-use crate::{Client, ContentId, Error, Event, Manifest, ModelRef};
+use crate::{Client, ContentId, Error, Event, Manifest, ModelFile, ModelRef};
 use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
@@ -6,7 +6,7 @@ use std::{
     time::SystemTime,
 };
 use tornad_catalog::atomic_write;
-use tornad_net::{Node, hash_file};
+use tornad_net::{Node, check_space, hash_file};
 
 /// One completed model installation. Registry entries never include partial downloads.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -352,17 +352,8 @@ impl Client {
         if needed == 0 {
             return Ok(());
         }
-        let free = fs4::available_space(self.paths.node())?;
-        if needed.saturating_add(SPARE) > free {
-            return Err(Error::Invalid(format!(
-                "not enough disk space for {}: it needs {}, {} is free and {} stays spare",
-                manifest.name,
-                gigabytes(needed),
-                gigabytes(free),
-                gigabytes(SPARE)
-            )));
-        }
-        Ok(())
+        let checked = check_space(&self.paths.node(), needed);
+        checked.map_err(|e| Error::Invalid(format!("{}: {e}", manifest.name)))
     }
     fn destination(
         &self,
@@ -521,11 +512,6 @@ pub struct Removed {
     /// Bytes the disk gained, as the volume reports it.
     pub freed: u64,
 }
-/// Free space a download leaves untouched, so the system keeps room to work.
-const SPARE: u64 = 1_000_000_000;
-fn gigabytes(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / 1e9)
-}
 /// Check the files of an installation. People can move or edit them, so say how to repair it.
 pub(crate) async fn check_installed(
     entry: &Installed,
@@ -597,7 +583,7 @@ impl Client {
         &self,
         manifest: &Manifest,
         since: Option<SystemTime>,
-    ) -> Vec<ContentId> {
+    ) -> Vec<ModelFile> {
         let links = self.paths.node().join("exports");
         let mut edited = Vec::new();
         for file in manifest.files.iter().filter(|f| Node::links(f.size)) {
@@ -608,13 +594,13 @@ impl Client {
             }
             // A link that is missing or out of reach says nothing about the bytes.
             if let Err(Error::Invalid(_)) = verify_file(&link, file).await {
-                edited.push(file.hash);
+                edited.push(file.clone());
             }
         }
         edited
     }
 }
-async fn verify_file(path: &Path, expected: &crate::ModelFile) -> Result<(), Error> {
+async fn verify_file(path: &Path, expected: &ModelFile) -> Result<(), Error> {
     let file = tokio::fs::File::open(path).await?;
     if file.metadata().await?.len() != expected.size {
         return Err(Error::Invalid(format!(

@@ -71,7 +71,8 @@ there, in `<output-parent>/.tornad-blobs/`, which their blobs can still use.
 `remove` deletes the blobs and `exports/` anchors that no remaining installation uses
 and that this home does not publish. A release kept private does not count as
 published. iroh-blobs deletes only through garbage collection, so one run protects
-every other blob. No manual fallback silently doubles same-volume storage.
+every other blob. No manual fallback silently doubles same-volume storage, and a copy
+from another volume leaves 1 GB free, like a download.
 
 The same kind of run forgets a linked file that changed in place: `seed` does this for
 damaged installations before it opens the store, and `get` before it uses a stored file
@@ -79,7 +80,8 @@ again. An intact installation or a new download then replaces the file. A crash 
 leave the old anchor, and the system can refuse to delete it, so retaining a file
 checks an anchor that leads elsewhere. A publication can be too large to read at each
 start: `seed` reads only the files with a later date than the publication, and leaves
-out a release with a changed one until it is published again.
+out a release with a changed one until it is published again. A program that keeps the
+old date hides its change. Peers still refuse the bytes.
 
 Providers are tried in catalog order, then live hints. One that fails, or stays silent for
 30 seconds, before it brings a new verified byte goes behind the others for five minutes.

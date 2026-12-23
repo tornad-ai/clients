@@ -7550,6 +7550,7 @@ dependencies = [
  "bao-tree",
  "blake3",
  "bytes",
+ "fs4",
  "futures-lite",
  "iroh",
  "iroh-blobs",

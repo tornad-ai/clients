@@ -105,23 +105,26 @@ impl Client {
             .map(str::to_owned)
     }
 
+    /// Whether this home publishes this source. Publishing writes the marker after the packet.
+    pub(crate) fn publishes(&self, source: &Source) -> bool {
+        let marker = self.paths.packet(source).with_extension("preview");
+        marker.exists()
+    }
+
     /// Everything this home publishes, except the releases that it does not share. `seed` offers
     /// it from the store, installed or not.
     pub(crate) fn published(&self, installed: &[Installed]) -> Result<HashSet<ContentId>, Error> {
         let mut published = HashSet::new();
         for source in self.sources() {
-            // Publishing writes this file. Another source keeps nothing here.
-            if !self
-                .paths
-                .packet(&source)
-                .with_extension("preview")
-                .exists()
-            {
+            // Another source keeps nothing here.
+            if !self.publishes(&source) {
                 continue;
             }
             let saved = self.saved_catalog(&source).map_err(|e| {
-                let problem = self.catalog_problem(&source, &e);
-                Error::Invalid(format!("{problem}, then remove the model"))
+                let (problem, name) = (self.catalog_problem(&source, &e), &source.name);
+                Error::Invalid(format!(
+                    "{problem}, then remove the model. If you no longer publish there, run tornad source remove {name} first"
+                ))
             })?;
             let Some((pointer, _, entries)) = saved else {
                 continue;
