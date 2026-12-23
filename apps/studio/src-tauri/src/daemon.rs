@@ -461,6 +461,7 @@ async fn write(
                     .sync(Some(&alias), state.emitter())
                     .await
                     .map_err(|_| "Could not update the Tornad catalog. Check your connection.")?;
+                state.update(status_changed);
                 cached_release(client, id)?.ok_or_else(|| MISSING_RELEASE.to_string())
             };
             match busy(client, state, work, None, None, rx, queue).await {
@@ -503,7 +504,7 @@ async fn write(
                 crate::publishing::repository_info(client, &alias)
             }
             .await;
-            answer(reply, result);
+            changed(state, reply, result);
         }
         Request::Connect(reply) => {
             let work = crate::publishing::login(client, &state.app);

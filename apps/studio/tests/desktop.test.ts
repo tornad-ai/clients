@@ -15,13 +15,13 @@ vi.mock('../src/lib/api', () => ({
     onEvent: async () => () => {},
     onStatus: async () => () => {},
     onVerification: async () => () => {},
-    status: async () => ({
+    status: vi.fn(async () => ({
       sharing: true,
       serving: null,
       error: null,
       local_only: true,
       problems: [],
-    }),
+    })),
     search: vi.fn(),
     installed: vi.fn(),
     sources: async () =>
@@ -324,6 +324,20 @@ test('discovery opens the newest source entry without installing it', async () =
   expect(screen.getByText('No matching models')).toBeTruthy();
   await click('Clear filters');
   await button('View model');
+});
+
+test('the sidebar leads to the reason why sharing stopped', async () => {
+  const reason = 'Sharing stopped: No space left on device';
+  vi.mocked(api.status).mockResolvedValueOnce({
+    sharing: false,
+    serving: null,
+    error: null,
+    local_only: false,
+    problems: [reason],
+  });
+  render(App);
+  await click(/^Stopped/);
+  expect(await screen.findByText(reason)).toBeTruthy();
 });
 
 test('Library keeps saying which model is not shared and how to repair it', async () => {
