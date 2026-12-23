@@ -254,7 +254,8 @@ impl Client {
         let size = kept.iter().try_fold(0u64, |sum, (_, file)| {
             Ok::<_, Error>(sum + std::fs::metadata(file)?.len())
         })?;
-        let node = Node::restricted(&self.paths.node(), self.local_only).await?;
+        let limit = self.paths.upload_limit()?;
+        let node = Node::restricted_with(&self.paths.node(), self.local_only, limit).await?;
         let result = async {
             emit(Event::Started {
                 name: name.clone(),
@@ -464,6 +465,72 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_push_shares_within_the_upload_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let client = Client::open(crate::Paths::at(&home.path().join("home")), true).unwrap();
+        let mut weights = b"GGUF".to_vec();
+        weights.resize(4 * 1024 * 1024, 7);
+        let model = home.path().join("Model");
+        std::fs::create_dir(&model).unwrap();
+        std::fs::write(model.join("weights.gguf"), &weights).unwrap();
+        // Two seconds for this file.
+        let limit = std::num::NonZeroU64::new(weights.len() as u64 / 2);
+        client.set_upload_limit(limit).unwrap();
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let credentials = Credentials {
+            site: format!("http://{}", site.local_addr().unwrap()),
+            namespace: "demo".into(),
+            secret: "token".into(),
+        };
+        let credentials = serde_json::to_vec(&credentials).unwrap();
+        std::fs::write(client.credentials_path(), credentials).unwrap();
+
+        let files = vec![tornad_core::ModelFile {
+            path: "weights.gguf".into(),
+            size: weights.len() as u64,
+            hash: ContentId::of(&weights),
+        }];
+        let manifest = Manifest {
+            v: 1,
+            name: "demo/Model".parse().unwrap(),
+            version: content_version(&files),
+            license: "MIT".into(),
+            description: String::new(),
+            files,
+            upstream: None,
+        };
+        let id = manifest.id().unwrap();
+        let reply = serde_json::json!({ "id": id, "url": "http://site.example", "created": true });
+        let (ready, address) = tokio::sync::oneshot::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut ready = Some(ready);
+        let until = async { drop(stopped.await) };
+        let push = client.push(&model, None, Some("MIT"), until, |event| {
+            if let Event::Serving { address, .. } = event {
+                ready.take().unwrap().send(address).unwrap();
+            }
+        });
+        let receive = async {
+            crate::report::tests::exchange(&site, &reply.to_string()).await;
+            let from = [address.await.unwrap()];
+            let peer = tempfile::tempdir().unwrap();
+            let node = Node::open(peer.path(), true).await.unwrap();
+            let started = std::time::Instant::now();
+            let file = &manifest.files[0];
+            node.fetch(file.hash, &from, file.size, |_| {})
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert!(elapsed.as_millis() > 1_800, "{elapsed:?}");
+            node.shutdown().await.unwrap();
+            drop(stop);
+        };
+        let (pushed, ()) = tokio::join!(push, receive);
+        pushed.unwrap();
+    }
+
     #[test]
     fn versions_follow_the_files() {
         let file = |path: &str, byte: u8| tornad_core::ModelFile {

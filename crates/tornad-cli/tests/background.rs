@@ -133,6 +133,29 @@ fn two_downloads_are_reseeded_after_the_original_peer_stops() {
     assert_eq!(pod.ok(&["list"]).as_array().unwrap().len(), 2);
 }
 
+/// Replacing the program leaves the old worker running, and up to 0.2.0 it knows no limit.
+#[test]
+fn a_limit_says_when_the_running_worker_may_ignore_it() {
+    let home = Home::new();
+    home.ok(&["seed", "--background"]);
+    home.ready();
+    let set = home.ok(&["upload-limit", "2.5"]);
+    assert_eq!(set, serde_json::json!({ "upload_limit": 2_500_000 }));
+
+    let mut status = home.ready();
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    status.as_object_mut().unwrap().remove("version");
+    let file = home
+        .0
+        .path()
+        .join("home with spaces/data/seeder/status.json");
+    assert!(file.is_file());
+    fs::write(&file, status.to_string()).unwrap();
+    let lifted = home.ok(&["upload-limit", "off"]);
+    let expected = serde_json::json!({ "upload_limit": null, "restart_needed": true });
+    assert_eq!(lifted, expected);
+}
+
 #[test]
 fn errors_do_not_enable_sharing_and_stale_status_is_ignored() {
     let pod = Home::new();

@@ -229,12 +229,15 @@ fn parse_hints(body: &[u8]) -> Option<Vec<String>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Read one HTTP request, return its JSON body, and answer with `reply`.
-    async fn exchange(listener: &tokio::net::TcpListener, reply: &str) -> serde_json::Value {
+    pub(crate) async fn exchange(
+        listener: &tokio::net::TcpListener,
+        reply: &str,
+    ) -> serde_json::Value {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut buffer = Vec::new();
         let body = loop {
