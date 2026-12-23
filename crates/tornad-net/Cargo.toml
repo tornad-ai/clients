@@ -19,7 +19,9 @@ rtc-ice = "=0.21.4"
 async-trait = "0.1"
 bytes = "1"
 iroh-blobs.workspace = true
+blake3.workspace = true
 bao-tree.workspace = true
+fs4.workspace = true
 iroh-mainline-address-lookup.workspace = true
 pkarr.workspace = true
 rand.workspace = true

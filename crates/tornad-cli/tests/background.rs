@@ -65,8 +65,8 @@ impl Drop for Home {
     }
 }
 
-#[test]
-fn two_downloads_are_reseeded_after_the_original_peer_stops() {
+/// A home that publishes and shares two small models, with their ids.
+fn demo_source() -> (Home, [String; 2]) {
     let source = Home::new();
     for model in ["tiny", "small"] {
         let folder = source.0.path().join("models").join(model);
@@ -91,6 +91,12 @@ fn two_downloads_are_reseeded_after_the_original_peer_stops() {
         format!("tornad:{}", model["id"].as_str().unwrap())
     });
     source.ok(&["seed", "--background"]);
+    (source, ids)
+}
+
+#[test]
+fn two_downloads_are_reseeded_after_the_original_peer_stops() {
+    let (source, ids) = demo_source();
     let origin = source.ready();
     let from = origin["address"].as_str().unwrap();
     let pod = Home::new();
@@ -154,6 +160,37 @@ fn a_limit_says_when_the_running_worker_may_ignore_it() {
     let lifted = home.ok(&["upload-limit", "off"]);
     let expected = serde_json::json!({ "upload_limit": null, "restart_needed": true });
     assert_eq!(lifted, expected);
+}
+
+#[test]
+fn a_damaged_model_is_left_out_and_named_in_the_status() {
+    let (source, ids) = demo_source();
+    let origin = source.ready();
+    let from = origin["address"].as_str().unwrap();
+    let pod = Home::new();
+    let tiny = pod.ok(&["get", &ids[0], "--from", from]);
+    pod.ok(&["get", &ids[1], "--from", from]);
+    assert_eq!(pod.ready().get("problems"), None);
+
+    pod.ok(&["seed", "--stop"]);
+    let folder = std::path::Path::new(tiny["path"].as_str().unwrap());
+    let file = tiny["manifest"]["files"][0]["path"].as_str().unwrap();
+    fs::remove_file(folder.join(file)).unwrap();
+    pod.ok(&["seed", "--background"]);
+    let status = pod.ready();
+    let problems = status["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{status}");
+    let problem = problems[0].as_str().unwrap();
+    assert!(problem.contains("demo/tiny is damaged"), "{problem}");
+    let mut text = Command::new(env!("CARGO_BIN_EXE_tornad"));
+    text.current_dir(pod.0.path())
+        .env("TORNAD_HOME", "./home with spaces")
+        .args(["--local-only", "seed", "--status"]);
+    let text = String::from_utf8(text.output().unwrap().stdout).unwrap();
+    assert!(text.contains(problem), "{text}");
+
+    pod.ok(&["remove", &ids[0]]);
+    assert_eq!(pod.ready().get("problems"), None);
 }
 
 #[test]

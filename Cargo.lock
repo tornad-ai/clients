@@ -7548,7 +7548,9 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "bao-tree",
+ "blake3",
  "bytes",
+ "fs4",
  "futures-lite",
  "iroh",
  "iroh-blobs",

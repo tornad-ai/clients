@@ -44,6 +44,9 @@ pub(crate) struct Status {
     address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     webrtc: Option<Vec<BrowserStats>>,
+    /// What sharing left out. The worker has no terminal to warn on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    problems: Vec<String>,
 }
 
 impl Status {
@@ -78,9 +81,10 @@ impl Status {
             .as_ref()
             .map(|id| format!("Endpoint: {id}\n"))
             .unwrap_or_default();
+        let problems: String = self.problems.iter().map(|p| format!("{p}\n")).collect();
         output::result(
             &self,
-            &format!("{state} ({mode}).\n{endpoint}Stop with tornad seed --stop.\n"),
+            &format!("{state} ({mode}).\n{endpoint}{problems}Stop with tornad seed --stop.\n"),
             json,
         )
     }
@@ -492,6 +496,7 @@ impl Service {
             discoverable,
             endpoint: None,
             address: None,
+            problems: Vec::new(),
         };
         let shutdown = shutdown_signal();
         tokio::pin!(shutdown);
@@ -526,12 +531,19 @@ impl Service {
             };
             client
                 .seed_with_discovery(&[], None, discoverable, until, |event| {
-                    if let Event::Serving { id, address } = event {
-                        let mut status = current.borrow_mut();
-                        status.state = Phase::Sharing;
-                        status.endpoint = Some(id);
-                        status.address = local_only.then_some(address);
-                        error.set(self.save(&status).err());
+                    let mut status = current.borrow_mut();
+                    match event {
+                        Event::Serving { id, address } => {
+                            status.state = Phase::Sharing;
+                            status.endpoint = Some(id);
+                            status.address = local_only.then_some(address);
+                            error.set(self.save(&status).err());
+                        }
+                        // Later warnings are about the network, not about a model.
+                        Event::Warning { message } if status.state == Phase::Starting => {
+                            status.problems.push(message);
+                        }
+                        _ => {}
                     }
                 })
                 .await?;
@@ -545,6 +557,7 @@ impl Service {
             }
             status.endpoint = None;
             status.address = None;
+            status.problems.clear();
             self.save(&status)?;
             drop(turn);
         }
@@ -698,6 +711,7 @@ mod tests {
             discoverable: false,
             endpoint: None,
             address: None,
+            problems: Vec::new(),
         };
         assert!(local.check(true, false).is_ok());
         assert!(local.check(false, false).is_err());

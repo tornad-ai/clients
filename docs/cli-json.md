@@ -44,6 +44,8 @@ when sharing is paused for this home. Running states are `starting`,
 `sharing` and `paused` with `pid`, `local_only` and `discoverable`.
 Only `sharing` includes the public `endpoint` ID. It also includes an encoded
 loopback `address` for `--from` when `local_only` is true. The PID is diagnostic.
+`problems` lists, as sentences, what sharing left out, such as a damaged model. It is
+absent when there is nothing to report.
 Use `seed --stop` on the same home to request shutdown.
 `upload-limit` returns `{"upload_limit":2500000}`, in bytes per second for all
 peers together, or `null` without a limit. `"restart_needed":true` means that the

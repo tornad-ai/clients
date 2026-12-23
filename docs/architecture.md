@@ -58,16 +58,30 @@ The filesystem store exports with iroh-blobs `ExportMode::TryReference` into a
 stable `data/node/exports/<blob-hash>` anchor, then hard-links that inode into the
 staging tree. Thus atomic directory rename, removal and restart do not invalidate
 iroh's external reference, and the store and installation do not contain two
-payload copies. Small inline blobs may still be duplicated by iroh. Hard links
-require a filesystem supporting them (APFS, ext4, NTFS); in-place edits affect the
-cache too, so model weights must be treated as immutable.
+payload copies. Hard links require a filesystem supporting them (APFS, ext4, NTFS);
+in-place edits affect the cache too, so model weights must be treated as immutable.
+iroh-blobs has its own copy of files up to 16 KiB in its database. Their exports are
+copies too, because people do edit a configuration in place.
 
-For an output on another volume, iroh exports a second stable anchor under
-`<output-parent>/.tornad-blobs/` using its own copy/reflink fallback. The staging
-link is on that volume. This case necessarily retains one copy per volume;
-`remove` deletes the blobs and `exports/` anchors no remaining installation uses;
-iroh-blobs deletes only through garbage collection, so one run protects every other
-blob. Anchors on another volume stay with the user-owned output they serve. No manual fallback silently doubles same-volume storage.
+An output on another volume is a plain copy that the store does not know: it would
+read from there even once the drive is gone, and exFAT has no hard links. This case
+necessarily retains one copy per volume. Versions up to 0.2.0 put a second anchor
+there, in `<output-parent>/.tornad-blobs/`, which their blobs can still use.
+
+`remove` deletes the blobs and `exports/` anchors that no remaining installation uses
+and that this home does not publish. A release kept private does not count as
+published. iroh-blobs deletes only through garbage collection, so one run protects
+every other blob. No manual fallback silently doubles same-volume storage, and a copy
+from another volume leaves 1 GB free, like a download.
+
+The same kind of run forgets a linked file that changed in place: `seed` does this for
+damaged installations before it opens the store, and `get` before it uses a stored file
+again. An intact installation or a new download then replaces the file. A crash can
+leave the old anchor, and the system can refuse to delete it, so retaining a file
+checks an anchor that leads elsewhere. A publication can be too large to read at each
+start: `seed` reads only the files with a later date than the publication, and leaves
+out a release with a changed one until it is published again. A program that keeps the
+old date hides its change. Peers still refuse the bytes.
 
 Providers are tried in catalog order, then live hints. One that fails, or stays silent for
 30 seconds, before it brings a new verified byte goes behind the others for five minutes.

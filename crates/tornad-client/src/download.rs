@@ -1,12 +1,12 @@
-use crate::{Client, ContentId, Error, Event, Manifest, ModelRef};
+use crate::{Client, ContentId, Error, Event, Manifest, ModelFile, ModelRef};
 use serde::{Deserialize, Serialize};
 use std::{
     future::Future,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
-use tokio::io::AsyncReadExt;
 use tornad_catalog::atomic_write;
-use tornad_net::Node;
+use tornad_net::{Node, check_space, hash_file};
 
 /// One completed model installation. Registry entries never include partial downloads.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -184,19 +184,34 @@ impl Client {
         let mut installed = self.list()?;
         let shared = choose_sharing(&installed, id, shared);
         let destination = output.map(std::path::absolute).transpose()?;
+        tokio::pin!(until);
         if let Some(index) = installed
             .iter()
             .position(|e| e.id == id && destination.as_ref().is_none_or(|path| path == &e.path))
         {
             let entry = &installed[index];
-            verify_directory(&entry.path, &entry.manifest).await?;
+            let check = async {
+                match check_installed(entry, &installed).await {
+                    Err(e) => Err((e, self.edited(&entry.manifest, None).await)),
+                    Ok(()) => Ok(()),
+                }
+            };
+            let checked = tokio::select! {
+                checked = check => checked,
+                () = &mut until => return Err(Error::Cancelled),
+            };
+            if let Err((e, edited)) = checked {
+                // The store must not keep the changed file once the original is back.
+                Node::forget_links(&self.paths.node(), &edited).await?;
+                return Err(e);
+            }
             if set_sharing(&mut installed, id, shared) {
                 self.save_installed(&installed)?;
             }
             return Ok(installed[index].clone());
         }
-        let node = Node::restricted(&self.paths.node(), self.local_only).await?;
-        let work = async {
+        let mut node = Node::restricted(&self.paths.node(), self.local_only).await?;
+        let prepare = async {
             if !self.local_only
                 && from.is_empty()
                 && let Some(alias) = source.as_deref()
@@ -240,6 +255,31 @@ impl Client {
                     m
                 }
             };
+            let edited = self.edited(&manifest, None).await;
+            Ok::<_, Error>((manifest, edited))
+        };
+        let prepared = tokio::select! {
+            prepared = prepare => prepared,
+            () = &mut until => Err(Error::Cancelled),
+        };
+        let (manifest, edited) = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                let _ = node.shutdown().await;
+                return Err(e);
+            }
+        };
+        if !edited.is_empty() {
+            // Another version has these files, and someone changed them there. Get them again.
+            node.shutdown().await?;
+            let stuck = Node::forget_links(&self.paths.node(), &edited).await?;
+            if let Some((link, e)) = stuck.first() {
+                let link = link.display();
+                return Err(Error::Invalid(format!("cannot replace {link} ({e})")));
+            }
+            node = Node::restricted(&self.paths.node(), self.local_only).await?;
+        }
+        let work = async {
             self.check_space(&node, &manifest).await?;
             let destination = self.destination(&manifest, id, output, &installed)?;
             if destination.try_exists()? {
@@ -259,8 +299,7 @@ impl Client {
                 .tempdir_in(parent)?;
             for file in &manifest.files {
                 let path = staging.path().join(&file.path);
-                node.export_on_volume(file.hash, &path, &parent.join(".tornad-blobs"))
-                    .await?;
+                node.export(file.hash, &path).await?;
                 // Bao already authenticated bytes in the store; only the declared size needs checking.
                 if std::fs::metadata(&path)?.len() != file.size {
                     return Err(Error::Invalid(format!("wrong file size: {}", file.path)));
@@ -313,17 +352,8 @@ impl Client {
         if needed == 0 {
             return Ok(());
         }
-        let free = fs4::available_space(self.paths.node())?;
-        if needed.saturating_add(SPARE) > free {
-            return Err(Error::Invalid(format!(
-                "not enough disk space for {}: it needs {}, {} is free and {} stays spare",
-                manifest.name,
-                gigabytes(needed),
-                gigabytes(free),
-                gigabytes(SPARE)
-            )));
-        }
-        Ok(())
+        let checked = check_space(&self.paths.node(), needed);
+        checked.map_err(|e| Error::Invalid(format!("{}: {e}", manifest.name)))
     }
     fn destination(
         &self,
@@ -351,10 +381,12 @@ impl Client {
         })
     }
     /// Remove an installed model, or what a stopped download left, and free the stored files
-    /// no other installation uses. Explicit -o directories are retained.
+    /// that no other installation uses and that this home does not publish. Explicit -o
+    /// directories are retained.
     pub async fn remove(&self, reference: &str) -> Result<Removed, Error> {
         let selector: ModelRef = reference.parse()?;
         let entries = self.list()?;
+        let published = self.published(&entries)?;
         let matched: Vec<_> = entries
             .iter()
             .filter(|e| match &selector {
@@ -395,9 +427,10 @@ impl Client {
         let mut doomed: Vec<ContentId> = std::iter::once(id)
             .chain(manifest.files.iter().map(|f| f.hash))
             .filter(|hash| {
-                !keep
-                    .iter()
-                    .any(|e| e.id == *hash || e.manifest.files.iter().any(|f| f.hash == *hash))
+                !published.contains(hash)
+                    && !keep
+                        .iter()
+                        .any(|e| e.id == *hash || e.manifest.files.iter().any(|f| f.hash == *hash))
             })
             .collect();
         if matched.is_empty() {
@@ -479,17 +512,60 @@ pub struct Removed {
     /// Bytes the disk gained, as the volume reports it.
     pub freed: u64,
 }
-/// Free space a download leaves untouched, so the system keeps room to work.
-const SPARE: u64 = 1_000_000_000;
-fn gigabytes(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / 1e9)
+/// Check the files of an installation. People can move or edit them, so say how to repair it.
+pub(crate) async fn check_installed(
+    entry: &Installed,
+    installed: &[Installed],
+) -> Result<(), Error> {
+    let checked = verify_directory(&entry.path, &entry.manifest).await;
+    checked.map_err(|e| Error::Invalid(repair(entry, installed, &e)))
 }
-pub(crate) async fn verify_directory(path: &Path, manifest: &Manifest) -> Result<(), Error> {
+fn repair(entry: &Installed, installed: &[Installed], e: &Error) -> String {
+    let label = |entry: &Installed| format!("{}@{}", entry.manifest.name, entry.manifest.version);
+    let (name, path) = (&entry.manifest.name, entry.path.display());
+    // Nothing says that the files are wrong.
+    if let Error::Io(e) = e {
+        return format!("{name} in {path} cannot be read ({e})");
+    }
+    // A folder deleted by hand can be used again. The last installation has it now.
+    let last = installed.iter().rfind(|other| other.path == entry.path);
+    if let Some(last) = last.filter(|last| last.id != entry.id) {
+        let (mut old, mut new) = (label(entry), label(last));
+        if old == new {
+            (old, new) = (entry.id.share_id(), last.id.share_id());
+        }
+        return format!(
+            "{old} is no longer in {path}: {new} is. Remove {old} if you do not need it"
+        );
+    }
+    let (problem, fix) = if entry.path.exists() {
+        (format!("damaged ({e})"), "Put the original file back")
+    } else {
+        (format!("not in {path}"), "Connect its drive or put it back")
+    };
+    // `remove` keeps a folder that its owner chose, and a download never writes in one.
+    let place = if entry.managed || !entry.path.exists() {
+        ""
+    } else {
+        " to a new folder"
+    };
+    // `remove` also deletes the good files, which can be the last ones anywhere.
+    format!(
+        "{name} is {problem}. {fix}, then restart sharing. If someone else shares it, you can also remove it and download it again{place}"
+    )
+}
+async fn verify_directory(path: &Path, manifest: &Manifest) -> Result<(), Error> {
     for file in &manifest.files {
         let mut cursor = path.to_path_buf();
         for part in file.path.split('/') {
             cursor.push(part);
-            if std::fs::symlink_metadata(&cursor)?.file_type().is_symlink() {
+            let found = std::fs::symlink_metadata(&cursor).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    Error::Invalid(format!("missing file: {}", path.join(&file.path).display()))
+                }
+                _ => e.into(),
+            })?;
+            if found.file_type().is_symlink() {
                 return Err(Error::Invalid(
                     "model directory contains a symbolic link".into(),
                 ));
@@ -499,24 +575,40 @@ pub(crate) async fn verify_directory(path: &Path, manifest: &Manifest) -> Result
     }
     Ok(())
 }
-async fn verify_file(path: &Path, expected: &crate::ModelFile) -> Result<(), Error> {
-    let mut file = tokio::fs::File::open(path).await?;
+impl Client {
+    /// The files of a model that the store has, but with other bytes now. It links to the
+    /// installed and published files, which people can change in place. `since` skips those
+    /// with an earlier date: a publication can take minutes to read.
+    pub(crate) async fn edited(
+        &self,
+        manifest: &Manifest,
+        since: Option<SystemTime>,
+    ) -> Vec<ModelFile> {
+        let links = self.paths.node().join("exports");
+        let mut edited = Vec::new();
+        for file in manifest.files.iter().filter(|f| Node::links(f.size)) {
+            let link = links.join(file.hash.to_string());
+            let date = std::fs::metadata(&link).and_then(|link| link.modified());
+            if since.is_some_and(|since| date.is_ok_and(|date| date < since)) {
+                continue;
+            }
+            // A link that is missing or out of reach says nothing about the bytes.
+            if let Err(Error::Invalid(_)) = verify_file(&link, file).await {
+                edited.push(file.clone());
+            }
+        }
+        edited
+    }
+}
+async fn verify_file(path: &Path, expected: &ModelFile) -> Result<(), Error> {
+    let file = tokio::fs::File::open(path).await?;
     if file.metadata().await?.len() != expected.size {
         return Err(Error::Invalid(format!(
             "wrong file size: {}",
             path.display()
         )));
     }
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let count = file.read(&mut buffer).await?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    if hasher.finalize().as_bytes() != &expected.hash.bytes() {
+    if hash_file(file).await? != expected.hash {
         return Err(Error::Invalid(format!(
             "file verification failed: {}",
             path.display()
