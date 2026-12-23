@@ -150,7 +150,7 @@ pub(crate) enum Command {
         )]
         report: Option<PathBuf>,
     },
-    /// Remove a managed installation; custom output directories and shared cache are retained.
+    /// Remove a model and its cached files; folders chosen with -o and files of other models stay.
     Remove { model: String },
     #[command(external_subcommand)]
     Query(Vec<String>),

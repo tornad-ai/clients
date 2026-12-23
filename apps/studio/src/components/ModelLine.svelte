@@ -51,7 +51,6 @@
   <td>
     <button
       class="identity"
-      aria-label={'Open ' + manifest.name}
       title={manifest.name + ' · ' + model.source}
       onclick={() => onopen(model)}
     >

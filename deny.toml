@@ -2,13 +2,12 @@
 all-features = true
 
 [advisories]
-# Upstream-only maintenance notices, reviewed 2026-10-27; no vulnerability
+# Upstream-only maintenance notices, reviewed 2026-12-22; no vulnerability
 # advisory is suppressed. Revisit when upgrading the pinned iroh family.
 ignore = [
   # Maintenance notice only. Recheck when updating iroh-blobs or Studio's Windows WMI stack.
   { id = "RUSTSEC-2026-0543", reason = "chrono via iroh-blobs and wmi, no patched version as of 2026-12-14" },
   { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill via postcard/heapless in iroh; no patched release" },
-  { id = "RUSTSEC-2024-0436", reason = "paste via netlink-packet-core in iroh's Linux address discovery; no patched release" },
   { id = "RUSTSEC-2024-0370", reason = "proc-macro-error via genawaiter in iroh-blobs/bao-tree; no patched release" },
   # Studio only, Linux D-Bus through tauri-plugin-single-instance; reviewed 2026-11-05.
   { id = "RUSTSEC-2026-0370", reason = "zvariant via zbus in tauri-plugin-single-instance; no safe upgrade yet" },

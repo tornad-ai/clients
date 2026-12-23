@@ -71,6 +71,11 @@ iroh-blobs deletes only through garbage collection, so one run protects every ot
 blob. Anchors on another volume stay with the user-owned output they serve, and are
 checked before another output uses them. No manual fallback silently doubles same-volume storage.
 
+Providers are tried in catalog order, then live hints. One that fails, or stays silent for
+30 seconds, before it brings a new verified byte goes behind the others for five minutes.
+One that was sending keeps its place. None is ever excluded, so a lone provider is still
+retried.
+
 Four blobs download concurrently. Each progress event names its file; events
 for that file follow `started`, monotonic `progress` or `cached`, then `finished`.
 `finished` means transport verification completed; the installation is published

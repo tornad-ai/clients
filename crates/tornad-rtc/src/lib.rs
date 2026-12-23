@@ -183,7 +183,7 @@ impl CustomSender for Pipe {
             .chunks(tx.segment_size.unwrap_or(tx.contents.len()).max(1))
         {
             // Reserve before allocating. A full bounded queue still models
-            // packet loss; iroh 1.4 does not retry pending custom sends.
+            // packet loss; iroh does not retry pending custom sends.
             self.enqueue(data)?;
         }
         Poll::Ready(Ok(()))
@@ -231,7 +231,7 @@ mod browser {
 
     #[allow(
         deprecated,
-        reason = "Use the same ring provider as iroh 1.4's Minimal preset"
+        reason = "Ring without the post-quantum group that iroh 1.7 prefers; peers agree on X25519"
     )]
     pub(super) fn crypto() -> CryptoProvider {
         // Wasm lacks native AES instructions. Keep every fallback, including
