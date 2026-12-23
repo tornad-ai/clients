@@ -720,14 +720,14 @@ async fn an_unreadable_saved_catalog_does_not_stop_sharing() {
         .unwrap();
     let data = home.path().join("data");
     let snapshot = data.join(format!("catalogs/{}.sqlite", signed.pointer.catalog));
-    std::fs::remove_file(&snapshot).unwrap();
+    std::fs::remove_file(snapshot).unwrap();
 
     let warnings = while_serving(&client, async |address| {
         assert!(received(address, kept.manifest.files[0].hash, SOON).await);
     });
     let warnings = warnings.await.unwrap();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    let named = warnings[0].contains(&snapshot.display().to_string());
+    let named = warnings[0].contains(&signed.pointer.catalog.to_string());
     assert!(warnings[0].starts_with("team: saved catalog unreadable (") && named);
     assert!(warnings[0].ends_with("; update this source"));
     // What an update does once it has the bytes.
