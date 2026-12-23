@@ -1,5 +1,5 @@
 use crate::{Client, ContentId, Entry, Error, Pointer, Source};
-use std::{path::Path, time::SystemTime};
+use std::{collections::HashSet, path::Path, time::SystemTime};
 use tornad_catalog::write_snapshot;
 use tornad_core::{FIXTURE_SECRET, next_seq, public_key};
 use tornad_net::{Node, SourceDiscovery, encode_packet};
@@ -103,6 +103,30 @@ impl Client {
         saved
             .strip_prefix(&format!("{catalog}:"))
             .map(str::to_owned)
+    }
+
+    /// Everything this home publishes. `seed` offers it from the store, installed or not.
+    pub(crate) fn published(&self) -> HashSet<ContentId> {
+        let mut published = HashSet::new();
+        for source in self.sources() {
+            let Ok(Some(pointer)) = self.saved_pointer(&source) else {
+                continue;
+            };
+            if self.local_preview(&source, pointer.catalog).is_none() {
+                continue;
+            }
+            let snapshot = self
+                .paths
+                .snapshots()
+                .join(format!("{}.sqlite", pointer.catalog));
+            // An unreadable catalog publishes nothing, and `seed` says so.
+            let entries = tornad_catalog::Catalog::open(&snapshot).and_then(|c| c.entries());
+            for entry in entries.into_iter().flatten() {
+                published.extend(entry.manifest.id());
+                published.extend(entry.manifest.files.iter().map(|file| file.hash));
+            }
+        }
+        published
     }
 
     /// Share the configured signer without reopening its private key.

@@ -35,7 +35,7 @@ impl Client {
         mut emit: impl FnMut(Event),
     ) -> Result<(), Error> {
         let installed = self.list()?;
-        let mut excluded: HashSet<_> = installed
+        let excluded: HashSet<_> = installed
             .iter()
             .filter(|e| e.shared == Some(false))
             .map(|e| e.id)
@@ -43,8 +43,9 @@ impl Client {
         let mut selected = Vec::new();
         if selectors.is_empty() {
             selected = installed
-                .into_iter()
+                .iter()
                 .filter(|e| e.shared == Some(true) && !excluded.contains(&e.id))
+                .cloned()
                 .collect();
         } else {
             for reference in selectors {
@@ -73,6 +74,31 @@ impl Client {
                 selected.push(matches[0].clone());
             }
         }
+        // Shutdown must also interrupt verification of multi-GB exports and relay startup.
+        tokio::pin!(until);
+        let check = async {
+            let (mut intact, mut damaged, mut edited) = (Vec::new(), Vec::new(), Vec::new());
+            for entry in selected {
+                match super::download::check_installed(&entry, &installed).await {
+                    Ok(()) => intact.push(entry),
+                    Err(e) if !selectors.is_empty() => return Err(e),
+                    // One damaged model must not stop the others.
+                    Err(e) => {
+                        edited.extend(self.edited(&entry.manifest).await);
+                        damaged.push((entry.id, e));
+                    }
+                }
+            }
+            Ok((intact, damaged, edited))
+        };
+        let (intact, damaged, edited) = tokio::select! {
+            biased;
+            () = &mut until => return Ok(()),
+            checked = check => checked?,
+        };
+        // Other models, mirrors and publications can have the same files. The store forgets
+        // them, which it can only do while it is closed, and takes those of an intact model.
+        Node::purge(&self.paths.node(), &edited).await?;
         let node = Node::seeder_with_stats(
             &self.paths.node(),
             self.local_only,
@@ -81,23 +107,6 @@ impl Client {
         .await?;
         let service = async {
             let mut allowed = SharedSet::default();
-            let (mut intact, mut left_out) = (Vec::new(), Vec::new());
-            for entry in selected {
-                match super::download::check_installed(&entry).await {
-                    Ok(()) => intact.push(entry),
-                    Err(e) if !selectors.is_empty() => return Err(e),
-                    // One damaged model must not stop the others.
-                    Err(e) => {
-                        // The store often links to the same files. When they changed there too,
-                        // no other copy, mirror or publication can offer them.
-                        if self.store_edited(&entry).await {
-                            excluded.insert(entry.id);
-                        }
-                        left_out.push((entry.id, e));
-                    }
-                }
-            }
-            intact.retain(|entry| !excluded.contains(&entry.id));
             for entry in intact {
                 node.import_bytes(&entry.manifest.bytes()?).await?;
                 for file in &entry.manifest.files {
@@ -159,7 +168,7 @@ impl Client {
                 }
             }
             // A damaged folder matters only when nothing else here holds the model.
-            for (id, e) in &left_out {
+            for (id, e) in &damaged {
                 if !allowed.versions.contains(id) {
                     emit(Event::Warning {
                         message: format!("Not shared: {e}"),
@@ -210,10 +219,9 @@ impl Client {
                 }
             }
         };
-        // Shutdown must also interrupt verification of multi-GB exports and relay startup.
         let result: Result<(), Error> = tokio::select! {
             biased;
-            _ = until => Ok(()),
+            () = &mut until => Ok(()),
             result = service => result,
         };
         let shutdown = node.shutdown().await;

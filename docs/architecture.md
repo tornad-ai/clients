@@ -58,18 +58,22 @@ The filesystem store exports with iroh-blobs `ExportMode::TryReference` into a
 stable `data/node/exports/<blob-hash>` anchor, then hard-links that inode into the
 staging tree. Thus atomic directory rename, removal and restart do not invalidate
 iroh's external reference, and the store and installation do not contain two
-payload copies. Small inline blobs may still be duplicated by iroh. Hard links
-require a filesystem supporting them (APFS, ext4, NTFS); in-place edits affect the
-cache too, so model weights must be treated as immutable.
+payload copies. Hard links require a filesystem supporting them (APFS, ext4, NTFS);
+in-place edits affect the cache too, so model weights must be treated as immutable.
+iroh-blobs has its own copy of files up to 16 KiB in its database. Their exports are
+copies too, because people do edit a configuration in place.
 
-For an output on another volume, iroh exports a second stable anchor under
-`<output-parent>/.tornad-blobs/` using its own copy/reflink fallback. The staging
-link is on that volume. This case necessarily retains one copy per volume;
-`remove` deletes the blobs and `exports/` anchors no remaining installation uses, and
-those edited in the removed copy, which another download would only link again;
-iroh-blobs deletes only through garbage collection, so one run protects every other
-blob. Anchors on another volume stay with the user-owned output they serve, and are
-checked before another output uses them. No manual fallback silently doubles same-volume storage.
+An output on another volume is a plain copy that the store does not know: it would
+read from there even once the drive is gone, and exFAT has no hard links. This case
+necessarily retains one copy per volume. Versions up to 0.2.0 put a second anchor
+there, in `<output-parent>/.tornad-blobs/`, which their blobs can still use.
+
+`remove` deletes the blobs and `exports/` anchors that no remaining installation uses
+and that this home does not publish. iroh-blobs deletes only through garbage
+collection, so one run protects every other blob. The same run forgets a linked file
+that changed in place: `seed` does this for damaged installations before it opens the
+store, and `get` before it uses a stored file again. An intact installation or a new
+download then replaces the file. No manual fallback silently doubles same-volume storage.
 
 Providers are tried in catalog order, then live hints. One that fails, or stays silent for
 30 seconds, before it brings a new verified byte goes behind the others for five minutes.

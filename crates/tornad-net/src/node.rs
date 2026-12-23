@@ -12,7 +12,13 @@ use iroh_blobs::{
         blobs::{AddPathOptions, BlobStatus, ExportMode, ExportOptions, ImportMode},
         downloader::{DownloadProgressItem, Downloader},
     },
-    store::{GcConfig, ProtectOutcome, fs::FsStore, fs::options::Options},
+    store::{
+        GcConfig, ProtectOutcome,
+        fs::{
+            FsStore,
+            options::{InlineOptions, Options},
+        },
+    },
     util::connection_pool,
 };
 use std::{
@@ -24,7 +30,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tornad_core::ContentId;
 
 /// Time without new verified bytes that a fetch tolerates.
@@ -248,7 +254,7 @@ impl Node {
         let created = match std::fs::hard_link(path, &anchor) {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(e) if e.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 }) => {
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                 // Cross-volume retention necessarily owns a separate payload on this volume.
                 self.import_file(path, expected).await?;
                 return self.export_anchor(expected, &anchor).await;
@@ -463,37 +469,36 @@ impl Node {
     /// Export verified bytes without duplicating their storage on the same filesystem.
     ///
     /// Iroh references a stable cache anchor; the caller receives a hard link which can
-    /// be renamed or removed without invalidating the store. Never modify these files
-    /// in place. Cross-volume exports use an adjacent anchor and iroh's copy fallback.
+    /// be renamed or removed without invalidating the store. Never modify a linked file in
+    /// place. Small files are copies, because people do edit a configuration. Another volume
+    /// gets copies too, unknown to the store: it would read them even once the drive is gone.
     pub async fn export(&self, id: ContentId, path: &Path) -> Result<(), Error> {
         let path = std::path::absolute(path)?;
         let parent = path
             .parent()
             .ok_or_else(|| Error::Invalid("export needs a parent".into()))?;
         std::fs::create_dir_all(parent)?;
+        let hash = Hash::from_bytes(id.bytes());
+        let status = self.store.blobs().status(hash).await.map_err(network)?;
+        if let BlobStatus::Complete { size } = status
+            && !Self::links(size)
+        {
+            let copy = self.store.blobs().export(hash, path);
+            return copy.await.map(drop).map_err(network);
+        }
         let anchor = self.exports.join(id.to_string());
         self.export_anchor(id, &anchor).await?;
-        std::fs::hard_link(&anchor, &path)?;
+        match std::fs::hard_link(&anchor, &path) {
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+                copy(&anchor, &path).await?;
+            }
+            linked => linked?,
+        }
         Ok(())
     }
-    /// Link a verified blob into a staging path, using a stable anchor on the output volume.
-    /// The anchor directory must outlive the staging directory and completed installation.
-    pub async fn export_on_volume(
-        &self,
-        id: ContentId,
-        path: &Path,
-        cache: &Path,
-    ) -> Result<(), Error> {
-        match self.export(id, path).await {
-            Ok(()) => Ok(()),
-            Err(Error::Io(e)) if e.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 }) => {
-                let anchor = std::path::absolute(cache.join(id.to_string()))?;
-                self.export_anchor(id, &anchor).await?;
-                std::fs::hard_link(anchor, path)?;
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
+    /// Whether the store only links to a file of this size. It has its own copy of smaller ones.
+    pub fn links(size: u64) -> bool {
+        size > InlineOptions::default().max_data_inlined
     }
     async fn export_anchor(&self, id: ContentId, target: &Path) -> Result<(), Error> {
         if target.try_exists()? {
@@ -615,6 +620,15 @@ impl Node {
     }
 }
 
+/// Copy in small steps, so that a stopped download does not wait for the end of a large file.
+async fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    let from = tokio::fs::File::open(from).await?;
+    let mut from = tokio::io::BufReader::with_capacity(1024 * 1024, from);
+    let mut to = tokio::fs::File::create(to).await?;
+    tokio::io::copy_buf(&mut from, &mut to).await?;
+    to.flush().await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,6 +653,24 @@ mod tests {
         assert_eq!(stun_url(Some(custom.clone())), Some(custom));
         assert_eq!(stun_url(Some(String::new())), None);
         assert_eq!(stun_url(Some("turn:relay.example".into())), None);
+    }
+
+    #[tokio::test]
+    async fn an_edit_in_place_reaches_the_store_only_through_a_link() {
+        let home = tempfile::tempdir().unwrap();
+        let node = Node::open(&home.path().join("node"), true).await.unwrap();
+        let small = InlineOptions::default().max_data_inlined;
+        for (size, linked) in [(small, false), (small + 1, true)] {
+            let [original, changed] = [1, 2].map(|byte| vec![byte; size as usize]);
+            let id = node.import_bytes(&original).await.unwrap();
+            let path = home.path().join(size.to_string());
+            node.export(id, &path).await.unwrap();
+            std::fs::write(&path, &changed).unwrap();
+            let read = node.read(id, size).await.unwrap();
+            assert!(read == if linked { changed } else { original });
+            assert_eq!(Node::links(size), linked);
+        }
+        node.shutdown().await.unwrap();
     }
 
     #[tokio::test]
