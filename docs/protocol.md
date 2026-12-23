@@ -134,7 +134,7 @@ an advisory lock per tornad home to prevent conflicting local mutations.
 
 ## Transport and persistence
 
-Iroh 1.4.1 establishes QUIC connections; iroh-blobs 0.103.1 transfers verified BLAKE3
+Iroh 1.7.0 establishes QUIC connections; iroh-blobs 0.103.1 transfers verified BLAKE3
 blobs. One persisted endpoint key per home is created atomically with mode 0600 on
 Unix. Malformed or broadly readable Unix keys are rejected rather than replaced.
 Windows key protection relies on the current user's application-directory ACLs.

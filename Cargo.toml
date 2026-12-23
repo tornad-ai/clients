@@ -27,7 +27,7 @@ futures-util = "0.3"
 icu_properties = "2.2"
 indicatif = "0.18"
 insta = { version = "1", features = ["json"] }
-iroh = "=1.4.1"
+iroh = "=1.7.0"
 iroh-blobs = { version = "=0.103.1", default-features = false, features = ["fs-store"] }
 iroh-mainline-address-lookup = "=0.6.1"
 pkarr = { version = "=8.1.0", default-features = false, features = ["dht"] }
