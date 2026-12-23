@@ -629,17 +629,22 @@ async fn verify_file(path: &Path, expected: &ModelFile, proven: &Proven) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Paths;
+    use std::time::Duration;
 
-    #[tokio::test]
-    async fn a_file_is_read_again_only_after_a_change() {
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("weights.bin");
-        let now = || file_state(&std::fs::metadata(&path).unwrap()).unwrap();
-        let expected = |bytes: &[u8]| ModelFile {
+    fn expected(bytes: &[u8]) -> ModelFile {
+        ModelFile {
             path: "weights.bin".into(),
             size: bytes.len() as u64,
             hash: ContentId::of(bytes),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_is_read_again_after_a_change() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("weights.bin");
+        let now = || file_state(&std::fs::metadata(&path).unwrap()).unwrap();
         let (original, modified) = (expected(b"original"), expected(b"modified"));
         let proven = Proven::default();
         std::fs::write(&path, b"original").unwrap();
@@ -651,17 +656,98 @@ mod tests {
 
         // The clock of a filesystem moves in steps of some milliseconds.
         let before = now();
+        let date = std::fs::metadata(&path).unwrap().modified().unwrap();
         for _ in 0..1_000 {
             std::fs::write(&path, b"modified").unwrap();
+            // As `cp -p` and rsync do. On Windows this hides the edit.
+            if cfg!(unix) {
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(date).unwrap();
+            }
             if now() != before {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(1));
         }
         let edited = verify_file(&path, &original, &proven).await;
         assert!(matches!(edited, Err(Error::Invalid(_))));
-        // Nothing reads a proven file, so nothing sees that this proof is wrong.
-        proven.lock().unwrap().insert((original.hash, now()));
-        verify_file(&path, &original, &proven).await.unwrap();
+    }
+
+    /// Windows dates files in steps of 16 ms, so two files can well have the same dates.
+    #[tokio::test]
+    async fn a_file_does_not_vouch_for_another_with_the_same_dates() {
+        let folder = tempfile::tempdir().unwrap();
+        let [right, wrong] = ["right", "wrong"].map(|name| folder.path().join(name));
+        std::fs::write(&right, b"original").unwrap();
+        std::fs::write(&wrong, b"modified").unwrap();
+        let dates = std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH);
+        #[cfg(windows)]
+        let dates = std::os::windows::fs::FileTimesExt::set_created(dates, SystemTime::UNIX_EPOCH);
+        for path in [&right, &wrong] {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_times(dates).unwrap();
+        }
+        let (original, proven) = (expected(b"original"), Proven::default());
+        verify_file(&right, &original, &proven).await.unwrap();
+        let other = verify_file(&wrong, &original, &proven).await;
+        assert!(matches!(other, Err(Error::Invalid(_))));
+    }
+
+    /// The bytes that are already read do not show it, so the date must be the one from before.
+    #[tokio::test]
+    async fn an_edit_during_the_reading_is_noticed_next_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("weights.bin");
+        let bytes = vec![7; 8 << 20];
+        std::fs::write(&path, &bytes).unwrap();
+        let (original, proven) = (expected(&bytes), Proven::default());
+        let edit = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut file, b"edited").unwrap();
+        };
+        let _ = tokio::join!(verify_file(&path, &original, &proven), edit);
+        let edited = verify_file(&path, &original, &proven).await;
+        assert!(matches!(edited, Err(Error::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn an_open_client_reads_its_library_once() {
+        let home = tempfile::tempdir().unwrap();
+        let client = Client::open(Paths::at(home.path()), true).unwrap();
+        let (path, links) = (
+            home.path().join("model"),
+            client.paths.node().join("exports"),
+        );
+        let file = expected(&[1; 32 * 1024]);
+        let (installed, link) = (path.join(&file.path), links.join(file.hash.to_string()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::write(&installed, [2; 32 * 1024]).unwrap();
+        std::fs::hard_link(&installed, &link).unwrap();
+        let manifest = Manifest {
+            v: 1,
+            name: "Demo/Model".parse().unwrap(),
+            version: "1".into(),
+            license: "MIT".into(),
+            description: String::new(),
+            files: vec![file.clone()],
+            upstream: None,
+        };
+        let entry = Installed {
+            id: ContentId::of(&manifest.bytes().unwrap()),
+            manifest,
+            path,
+            managed: true,
+            shared: Some(true),
+        };
+        assert!(client.check_installed(&entry, &[]).await.is_err());
+        assert_eq!(client.edited(&entry.manifest, None).await, [file.clone()]);
+        // Nothing reads a proven file, so nothing sees that this proof is wrong. It holds for
+        // the link too, which is the same file.
+        let state = file_state(&std::fs::metadata(&installed).unwrap()).unwrap();
+        client.proven.lock().unwrap().insert((file.hash, state));
+        client.check_installed(&entry, &[]).await.unwrap();
+        assert_eq!(client.edited(&entry.manifest, None).await, []);
     }
 }
