@@ -4,6 +4,8 @@ import type { Installed, SearchHit } from '@tornad/ui';
 import capability from '../src-tauri/capabilities/default.json';
 import config from '../src-tauri/tauri.conf.json';
 import App from '../src/App.svelte';
+import Library from '../src/components/Library.svelte';
+import Sidebar from '../src/components/Sidebar.svelte';
 import { api } from '../src/lib/api';
 
 vi.mock('../src/lib/api', () => ({
@@ -13,12 +15,13 @@ vi.mock('../src/lib/api', () => ({
     onEvent: async () => () => {},
     onStatus: async () => () => {},
     onVerification: async () => () => {},
-    status: async () => ({
+    status: vi.fn(async () => ({
       sharing: true,
       serving: null,
       error: null,
       local_only: true,
-    }),
+      problems: [],
+    })),
     search: vi.fn(),
     installed: vi.fn(),
     sources: async () =>
@@ -321,4 +324,87 @@ test('discovery opens the newest source entry without installing it', async () =
   expect(screen.getByText('No matching models')).toBeTruthy();
   await click('Clear filters');
   await button('View model');
+});
+
+test('the sidebar leads to the reason why sharing stopped', async () => {
+  const reason = 'Sharing stopped: No space left on device';
+  vi.mocked(api.status).mockResolvedValueOnce({
+    sharing: false,
+    serving: null,
+    error: null,
+    local_only: false,
+    problems: [reason],
+  });
+  render(App);
+  await click(/^Stopped/);
+  expect(await screen.findByText(reason)).toBeTruthy();
+});
+
+test('Library keeps saying which model is not shared and how to repair it', async () => {
+  const problem =
+    'Not shared: team/Sketch is damaged (missing file: /test/Sketch/sample.json). Remove it, then download it again';
+  const props = {
+    installed: [installation],
+    problems: [problem],
+    onopen: vi.fn(),
+    onshare: vi.fn(),
+    onremove: vi.fn(),
+    onfolder: vi.fn(),
+    ondiscover: vi.fn(),
+  };
+  const { rerender } = render(Library, props);
+  expect(screen.getByText(problem)).toBeTruthy();
+  // The same reason can come twice, and a long list folds away.
+  await rerender({ ...props, problems: Array(50).fill(problem) });
+  expect(screen.getByText('47 more')).toBeTruthy();
+  expect(screen.getAllByText(problem)).toHaveLength(50);
+  await rerender({ ...props, problems: [] });
+  expect(screen.queryByText('Sharing needs attention')).toBeNull();
+});
+
+test('Library lists a version in two folders and two versions in one', () => {
+  render(Library, {
+    installed: [
+      installation,
+      { ...installation, path: '/test/copy' },
+      { ...installation, id: first.id },
+    ],
+    problems: [],
+    onopen: vi.fn(),
+    onshare: vi.fn(),
+    onremove: vi.fn(),
+    onfolder: vi.fn(),
+    ondiscover: vi.fn(),
+  });
+  expect(screen.getAllByRole('button', { name: /^Remove/ })).toHaveLength(3);
+});
+
+test('Sidebar announces and opens what sharing left out', async () => {
+  const onview = vi.fn();
+  const status = {
+    sharing: true,
+    serving: 'key',
+    error: null,
+    local_only: false,
+    problems: [] as string[],
+  };
+  const props = {
+    view: { kind: 'transfers' as const },
+    status,
+    sources: [],
+    installed: 0,
+    downloading: 0,
+    active: undefined,
+    syncing: false,
+    onview,
+    onsharing: vi.fn(),
+  };
+  const { rerender } = render(Sidebar, props);
+  const region = screen.getByRole('status');
+  expect(region.textContent).toBe('');
+  const problems = ['Not shared: team/A is damaged'];
+  await rerender({ ...props, status: { ...status, problems } });
+  expect(region.textContent).toBe('Sharing needs attention. See Library.');
+  await fireEvent.click(screen.getByTitle('See what needs attention'));
+  expect(onview).toHaveBeenCalledWith({ kind: 'library' });
 });

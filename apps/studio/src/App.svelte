@@ -36,6 +36,7 @@
     type Download,
   } from './lib/downloads';
   import type { Command } from './lib/palette';
+  import { sharingLabel } from './lib/sharing';
   import { moved } from './lib/sources';
   import {
     applyTheme,
@@ -68,6 +69,7 @@
     serving: null,
     error: null,
     local_only: false,
+    problems: [],
   });
   let theme = $state<Theme>(loadTheme());
   let palette = $state(false);
@@ -526,7 +528,7 @@
           <div class="sharing-note">
             All files will be saved to Library. {status.sharing
               ? 'Sharing starts after verification. You can turn it off in Library.'
-              : 'Sharing is paused.'}
+              : `Sharing is ${sharingLabel(status, false).toLowerCase()}.`}
           </div>
         {/if}
         {#key opened.id}
@@ -613,6 +615,7 @@
         {:else if view.kind === 'library'}
           <Library
             {installed}
+            problems={status.problems}
             onopen={openInstalled}
             onshare={async (model) => {
               try {

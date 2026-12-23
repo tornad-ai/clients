@@ -6,6 +6,7 @@
   import { fraction, type Download } from '../lib/downloads';
   import type { View } from '../lib/catalog';
   import type { Status } from '../lib/api';
+  import { sharingLabel } from '../lib/sharing';
   import logo from '../tornad.svg';
   let {
     view,
@@ -138,21 +139,18 @@
     <div class="sharing">
       <button
         class="details"
-        onclick={() => onview({ kind: 'settings' })}
-        title="Sharing settings"
+        onclick={() =>
+          onview({ kind: status.problems.length ? 'library' : 'settings' })}
+        title={status.problems.length
+          ? 'See what needs attention'
+          : 'Sharing settings'}
       >
         <Icon name="sources" size="17" />
         <span
-          >{status.error
-            ? 'Unavailable'
-            : !status.sharing
-              ? 'Paused'
-              : status.serving
-                ? 'Sharing'
-                : active || syncing
-                  ? 'Waiting'
-                  : 'Connecting…'}
-          {#if status.local_only}<small>Local mode</small>{/if}
+          >{sharingLabel(status, !!active || syncing)}
+          {#if status.problems.length}<small class="attention"
+              >See Library</small
+            >{:else if status.local_only}<small>Local mode</small>{/if}
         </span>
       </button>
       <button
@@ -163,6 +161,12 @@
         disabled={!!status.error}
         onclick={() => onsharing(!status.sharing)}
       ></button>
+      <!-- Browsers ignore a live region inside a button. A stop has its own notice. -->
+      <span class="visually-hidden" role="status"
+        >{status.sharing && status.problems.length
+          ? 'Sharing needs attention. See Library.'
+          : ''}</span
+      >
     </div>
   </footer>
 </aside>
@@ -322,6 +326,9 @@
     display: block;
     font-size: 10.5px;
     color: var(--faint);
+  }
+  .details small.attention {
+    color: var(--warning);
   }
   .details:hover {
     color: var(--text);

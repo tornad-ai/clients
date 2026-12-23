@@ -4,6 +4,7 @@
   import Icon from './Icon.svelte';
   let {
     installed,
+    problems,
     onopen,
     onremove,
     onshare,
@@ -11,6 +12,8 @@
     ondiscover,
   }: {
     installed: Installed[];
+    /** What sharing left out, or why it stopped. */
+    problems: string[];
     onopen: (id: string) => void;
     onshare: (model: Installed) => Promise<void>;
     onremove: (m: Installed) => void;
@@ -33,14 +36,32 @@
   }
 </script>
 
+{#snippet reasons(list: string[])}
+  {#each list as reason, i (i)}<p class="selectable">{reason}</p>{/each}
+{/snippet}
+
 <section class="page">
+  {#if problems.length}
+    <div class="panel problems">
+      <h2 class="panel-title">Sharing needs attention</h2>
+      {@render reasons(problems.slice(0, 3))}
+      {#if problems.length > 3}
+        <details>
+          <summary>{problems.length - 3} more</summary>
+          {@render reasons(problems.slice(3))}
+        </details>
+      {/if}
+    </div>
+  {/if}
   {#if installed.length}
     <div class="panel">
       <h2 class="panel-title">
         Installed<small>{installed.length} · {formatBytes(total)}</small>
       </h2>
       <ul>
-        {#each installed as model (model.id)}
+        <!-- A version can be in two folders. A folder deleted by hand can come back with
+          another version, while the first one is still listed. -->
+        {#each installed as model (model.id + model.path)}
           <li>
             <button class="open" onclick={() => onopen(model.id)}
               ><Glyph name={model.manifest.name} size={34} />
@@ -98,7 +119,7 @@
     <div class="panel empty">
       <Icon name="library" size="26" />
       <h2>Your library is empty</h2>
-      <p>Choose Get on a model to download and verify its files.</p>
+      <p>Models you download appear here once their files are verified.</p>
       <button class="control primary" onclick={ondiscover}>Browse models</button
       >
     </div>
@@ -106,6 +127,25 @@
 </section>
 
 <style>
+  .problems {
+    border-color: var(--danger-border);
+    margin-bottom: 14px;
+  }
+  .problems p {
+    padding: 10px 14px;
+    overflow-wrap: anywhere;
+  }
+  .problems p + p,
+  .problems details,
+  .problems summary + p {
+    border-top: 1px solid var(--divider);
+  }
+  .problems summary {
+    padding: 10px 14px;
+    color: var(--accent);
+    /* The panel clips what sticks out. */
+    outline-offset: -2px;
+  }
   li,
   .open {
     display: flex;

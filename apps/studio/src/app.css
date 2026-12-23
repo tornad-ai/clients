@@ -164,6 +164,13 @@ button.control.danger:hover:enabled {
   transform: translateX(13px);
   background: var(--ink);
 }
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
 .page {
   padding: 0 var(--gutter) 24px;
   max-width: calc(var(--tn-canvas) + var(--gutter) * 2);
