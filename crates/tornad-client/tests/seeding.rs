@@ -1008,8 +1008,6 @@ async fn a_client_that_stays_open_still_notices_an_edit() {
     assert_shared(&client, file).await;
     // Nobody shares between this change and its repair. The store still links to the change.
     std::fs::write(&path, weights(2)).unwrap();
-    // Windows dates files in steps of 16 ms, and gives the new file the age of the old one.
-    tokio::time::sleep(Duration::from_millis(50)).await;
     replace(&path, &weights(1));
     assert_shared(&client, file).await;
 }

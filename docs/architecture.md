@@ -75,8 +75,8 @@ every other blob. No manual fallback silently doubles same-volume storage, and a
 from another volume leaves 1 GB free, like a download.
 
 The same kind of run forgets a linked file that changed in place: `seed` does this for
-damaged installations before it opens the store, and `get` before it uses a stored file
-again. An intact installation or a new download then replaces the file. A crash can
+the installations it shares before it opens the store, and `get` before it uses a stored
+file again. An intact installation or a new download then replaces the file. A crash can
 leave the old anchor, and the system can refuse to delete it, so retaining a file
 checks an anchor that leads elsewhere. A publication can be too large to read at each
 start: `seed` reads only the files with a later date than the publication, and leaves
@@ -94,12 +94,17 @@ for that file follow `started`, monotonic `progress` or `cached`, then `finished
 only after all exports pass size checks. Fresh verified exports are not rehashed.
 Reusing an existing user-visible installation still hashes it: this catches
 same-size in-place edits since the preceding command. Seeding also validates
-user-visible files before serving them. Studio restarts sharing after every
-change, so an open client reads a file again only if it has changed since it
-last matched. It knows the file by its identity and the date of its last change.
+user-visible files before serving them, and the anchors that the store reads.
+On the home's volume both are one file, which is read once. A model on another
+volume has its own copy in the store, so the first start reads twice as much.
+
+Studio restarts sharing after every change, so an open client reads a file again
+only if it has changed since it last matched. It knows the file by its volume,
+its number there and the date of its last change. Two kinds of edit show later.
 On Windows, and on a FAT or exFAT drive, a program can put the old date back:
-that edit is found at the next launch. Until then peers reject its bytes,
-because they check every block.
+that edit is found at the next launch. On macOS, an edit through a memory map
+shows once the program flushes or closes the map. Until then peers reject the
+bytes, because they check every block.
 
 Third-party logs default to `error`, tornad diagnostics to `warn`; `-v` enables
 third-party `info`/`warn` diagnostics and `-vv` enables `debug`.

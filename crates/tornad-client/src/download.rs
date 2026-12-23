@@ -596,9 +596,8 @@ impl Client {
     }
 }
 async fn verify_file(path: &Path, expected: &ModelFile, proven: &Proven) -> Result<(), Error> {
-    let file = tokio::fs::File::open(path).await?;
-    let metadata = file.metadata().await?;
-    if metadata.len() != expected.size {
+    let file = tokio::fs::File::open(path).await?.into_std().await;
+    if file.metadata()?.len() != expected.size {
         return Err(Error::Invalid(format!(
             "wrong file size: {}",
             path.display()
@@ -606,7 +605,7 @@ async fn verify_file(path: &Path, expected: &ModelFile, proven: &Proven) -> Resu
     }
     // Taken before the bytes are read, which can take minutes: a change made meanwhile shows
     // next time.
-    let state = file_state(&metadata).map(|state| (expected.hash, state));
+    let state = file_state(&file).map(|state| (expected.hash, state));
     if let Some(state) = &state
         && proven.lock().is_ok_and(|proven| proven.contains(state))
     {
@@ -644,7 +643,7 @@ mod tests {
     async fn a_file_is_read_again_after_a_change() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("weights.bin");
-        let now = || file_state(&std::fs::metadata(&path).unwrap()).unwrap();
+        let now = || file_state(&std::fs::File::open(&path).unwrap()).unwrap();
         let (original, modified) = (expected(b"original"), expected(b"modified"));
         let proven = Proven::default();
         std::fs::write(&path, b"original").unwrap();
@@ -742,10 +741,13 @@ mod tests {
             shared: Some(true),
         };
         assert!(client.check_installed(&entry, &[]).await.is_err());
-        assert_eq!(client.edited(&entry.manifest, None).await, [file.clone()]);
+        assert_eq!(
+            client.edited(&entry.manifest, None).await,
+            entry.manifest.files
+        );
         // Nothing reads a proven file, so nothing sees that this proof is wrong. It holds for
         // the link too, which is the same file.
-        let state = file_state(&std::fs::metadata(&installed).unwrap()).unwrap();
+        let state = file_state(&std::fs::File::open(&installed).unwrap()).unwrap();
         client.proven.lock().unwrap().insert((file.hash, state));
         client.check_installed(&entry, &[]).await.unwrap();
         assert_eq!(client.edited(&entry.manifest, None).await, []);

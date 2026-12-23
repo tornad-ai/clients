@@ -1,5 +1,5 @@
 //! Local files, read in small steps so that stopping does not wait for the end of a large one.
-use std::{fs::Metadata, io, path::Path};
+use std::{io, path::Path};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
@@ -27,26 +27,35 @@ pub fn check_space(folder: &Path, needed: u64) -> Result<(), crate::Error> {
 #[cfg(unix)]
 pub type FileState = (u64, u64, i64, i64);
 /// Which file it is, and when it last changed. All links to a file have the same.
-#[cfg(not(unix))]
-pub type FileState = (std::time::SystemTime, std::time::SystemTime);
+#[cfg(windows)]
+pub type FileState = (u64, u64, Option<u64>, Option<u64>);
 
-/// The state to compare with a later one, or with that of another path.
+/// The state to compare with a later one, or with that of another file.
 #[cfg(unix)]
-pub fn file_state(metadata: &Metadata) -> Option<FileState> {
+pub fn file_state(file: &std::fs::File) -> Option<FileState> {
     use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().ok()?;
     // Not the modification date. Programs can set it, and macOS leaves it as it is when a
     // program writes through a memory map.
     let changed = (metadata.ctime(), metadata.ctime_nsec());
     Some((metadata.dev(), metadata.ino(), changed.0, changed.1))
 }
-/// The state to compare with a later one, or with that of another path.
-#[cfg(not(unix))]
-pub fn file_state(metadata: &Metadata) -> Option<FileState> {
-    Some((metadata.created().ok()?, metadata.modified().ok()?))
+/// The state to compare with a later one, or with that of another file.
+#[cfg(windows)]
+pub fn file_state(file: &std::fs::File) -> Option<FileState> {
+    // The standard library has the dates only, and two files often have the same ones.
+    let info = winapi_util::file::information(file).ok()?;
+    Some((
+        info.volume_serial_number(),
+        info.file_index(),
+        info.creation_time(),
+        info.last_write_time(),
+    ))
 }
 
 /// The hash of the rest of a file.
-pub async fn hash_file(mut file: File) -> io::Result<ContentId> {
+pub async fn hash_file(file: std::fs::File) -> io::Result<ContentId> {
+    let mut file = File::from_std(file);
     let (mut hasher, mut buffer) = (blake3::Hasher::new(), vec![0; STEP]);
     loop {
         let count = file.read(&mut buffer).await?;

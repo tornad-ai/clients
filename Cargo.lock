@@ -7567,6 +7567,7 @@ dependencies = [
  "tornad-rtc",
  "tracing",
  "webrtc",
+ "winapi-util",
 ]
 
 [[package]]
