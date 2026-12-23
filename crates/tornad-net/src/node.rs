@@ -14,7 +14,7 @@ use iroh_blobs::{
     util::connection_pool,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -50,10 +50,19 @@ fn stun_url(setting: Option<String>) -> Option<String> {
     }
 }
 
-/// The given order, with the providers that let this node down last, oldest failure first.
-fn by_reliability(providers: &[EndpointId], failed: &[EndpointId]) -> Vec<EndpointId> {
+/// How long a provider that brought nothing stays behind the others. It may only have been
+/// restarting, and the next one can be far slower, so a long download goes back to it.
+const BEHIND: Duration = Duration::from_secs(5 * 60);
+
+/// The given order, with the providers that lately brought nothing last, oldest failure first.
+fn by_reliability(
+    providers: &[EndpointId],
+    failed: &HashMap<EndpointId, Instant>,
+    now: Instant,
+) -> Vec<EndpointId> {
+    let lately = |at: &&Instant| now.duration_since(**at) < BEHIND;
     let mut ordered = providers.to_vec();
-    ordered.sort_by_key(|id| failed.iter().position(|f| f == id).map_or(0, |i| i + 1));
+    ordered.sort_by_key(|id| failed.get(id).filter(lately));
     ordered
 }
 
@@ -78,8 +87,8 @@ pub struct Node {
     addresses: MemoryLookup,
     exports: PathBuf,
     pub(crate) sharing: Option<crate::sharing::Sharing>,
-    /// Providers that failed or went silent, latest last. Files after the first avoid them.
-    failed: Mutex<Vec<EndpointId>>,
+    /// Providers that brought nothing when asked for a file, and when. The next files avoid them.
+    failed: Mutex<HashMap<EndpointId, Instant>>,
 }
 impl Node {
     /// Open a stable identity and store. Local-only mode disables relays and public discovery.
@@ -271,14 +280,12 @@ impl Node {
     ) -> Result<(), Error> {
         self.fetch_within(id, from, limit, emit, PATIENCE).await
     }
-    fn failures(&self) -> MutexGuard<'_, Vec<EndpointId>> {
+    fn failures(&self) -> MutexGuard<'_, HashMap<EndpointId, Instant>> {
         self.failed.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// Try this provider after the others from now on. It is never excluded.
+    /// Try this provider after the others for a while. It is never excluded.
     fn demote(&self, provider: EndpointId) {
-        let mut failed = self.failures();
-        failed.retain(|id| *id != provider);
-        failed.push(provider);
+        self.failures().insert(provider, Instant::now());
     }
     async fn fetch_within(
         &self,
@@ -333,7 +340,7 @@ impl Node {
         let mut pause = Duration::from_secs(1);
         loop {
             let before = seen.bytes;
-            let ordered = by_reliability(&providers, &self.failures());
+            let ordered = by_reliability(&providers, &self.failures(), Instant::now());
             let Err(e) = self
                 .attempt(hash, ordered, limit, &mut seen, &mut emit, patience.stall)
                 .await?
@@ -377,12 +384,14 @@ impl Node {
             .stream()
             .await
             .map_err(network)?;
-        let mut trying = None;
+        // The provider in use, until it brings new bytes. A cut says nothing about one that did:
+        // its owner restarted it, or this network changed.
+        let mut silent = None;
         loop {
             let Ok(item) = tokio::time::timeout(stall, stream.next()).await else {
                 // The downloader only moves on when a provider fails, and this one is still
                 // connected.
-                if let Some(id) = trying {
+                if let Some(id) = silent {
                     self.demote(id);
                 }
                 return Ok(Err(Error::Invalid(
@@ -401,11 +410,14 @@ impl Node {
                             bytes,
                             at: Instant::now(),
                         };
+                        silent = None;
                     }
                     emit(Transfer::Progress(bytes));
                 }
-                Some(DownloadProgressItem::TryProvider { id, .. }) => trying = Some(id),
-                Some(DownloadProgressItem::ProviderFailed { id, .. }) => self.demote(id),
+                Some(DownloadProgressItem::TryProvider { id, .. }) => silent = Some(id),
+                Some(DownloadProgressItem::ProviderFailed { id, .. }) if silent == Some(id) => {
+                    self.demote(id);
+                }
                 Some(DownloadProgressItem::Error(e)) => return Ok(Err(network(e))),
                 Some(DownloadProgressItem::DownloadError) => {
                     return Ok(Err(Error::Invalid(
@@ -740,14 +752,7 @@ mod tests {
         .await
         .unwrap();
     }
-    /// Serve a blob on a bare endpoint, closing the first `drop` connections before the request.
-    async fn flaky_provider(
-        bytes: &[u8],
-        drop: usize,
-    ) -> (String, ContentId, tokio::task::JoinHandle<usize>) {
-        use iroh::protocol::ProtocolHandler;
-        let store = iroh_blobs::store::mem::MemStore::new();
-        let tag = store.blobs().add_slice(bytes).await.unwrap();
+    async fn bare_endpoint() -> (Endpoint, String) {
         let endpoint = Endpoint::builder(presets::Minimal)
             .clear_ip_transports()
             .bind_addr("127.0.0.1:0")
@@ -757,6 +762,17 @@ mod tests {
             .await
             .unwrap();
         let addr = serde_json::to_string(&endpoint.addr()).unwrap();
+        (endpoint, addr)
+    }
+    /// Serve a blob on a bare endpoint, closing the first `drop` connections before the request.
+    async fn flaky_provider(
+        bytes: &[u8],
+        drop: usize,
+    ) -> (String, ContentId, tokio::task::JoinHandle<usize>) {
+        use iroh::protocol::ProtocolHandler;
+        let store = iroh_blobs::store::mem::MemStore::new();
+        let tag = store.blobs().add_slice(bytes).await.unwrap();
+        let (endpoint, addr) = bare_endpoint().await;
         let server = tokio::spawn(async move {
             let protocol = BlobsProtocol::new(&store, None);
             let mut accepted = 0;
@@ -793,26 +809,27 @@ mod tests {
         .unwrap();
     }
     #[test]
-    fn failed_providers_go_last_in_order_of_failure() {
+    fn providers_that_brought_nothing_go_last_for_a_while() {
         let [a, b, c] = [1, 2, 3].map(|n| iroh::SecretKey::from_bytes(&[n; 32]).public());
-        assert_eq!(by_reliability(&[a, b, c], &[]), [a, b, c]);
-        assert_eq!(by_reliability(&[a, b, c], &[a]), [b, c, a]);
-        assert_eq!(by_reliability(&[a, b, c], &[c, a]), [b, c, a]);
-        assert_eq!(by_reliability(&[a, b], &[b, a]), [b, a]);
-        assert_eq!(by_reliability(&[a], &[c]), [a]);
-        assert!(by_reliability(&[], &[a]).is_empty());
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let order = |providers: &[EndpointId], failed: &[(EndpointId, u64)], now| {
+            let failed = failed.iter().map(|(id, at)| (*id, after(*at))).collect();
+            by_reliability(providers, &failed, after(now))
+        };
+        assert_eq!(order(&[a, b, c], &[], 0), [a, b, c]);
+        assert_eq!(order(&[a, b, c], &[(a, 0)], 9), [b, c, a]);
+        assert_eq!(order(&[a, b, c], &[(a, 5), (c, 1)], 9), [b, c, a]);
+        assert_eq!(order(&[a, b], &[(a, 5), (b, 1)], 9), [b, a]);
+        assert_eq!(order(&[a], &[(c, 1)], 9), [a]);
+        assert!(order(&[], &[(a, 1)], 9).is_empty());
+        // The first one had only been restarting: it comes back before the second one.
+        assert_eq!(order(&[a, b], &[(a, 0)], 299), [b, a]);
+        assert_eq!(order(&[a, b], &[(a, 0)], 300), [a, b]);
     }
     /// Accept connections and never answer a request, as a suspended seeder does.
     async fn silent_provider() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .clear_ip_transports()
-            .bind_addr("127.0.0.1:0")
-            .unwrap()
-            .alpns(vec![iroh_blobs::ALPN.to_vec()])
-            .bind()
-            .await
-            .unwrap();
-        let addr = serde_json::to_string(&endpoint.addr()).unwrap();
+        let (endpoint, addr) = bare_endpoint().await;
         let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = accepted.clone();
         tokio::spawn(async move {
@@ -834,8 +851,9 @@ mod tests {
             let receiver = Node::open(b.path(), true).await.unwrap();
             let (silent, accepted) = silent_provider().await;
             let from = [silent, seed.address().unwrap()];
+            // Long enough for a busy machine to answer: only the silent one may run out of it.
             let patience = Patience {
-                stall: Duration::from_secs(1),
+                stall: Duration::from_secs(4),
                 ..PATIENCE
             };
             let first = seed.import_bytes(&[1; 64 * 1024]).await.unwrap();
@@ -870,13 +888,50 @@ mod tests {
             receiver.fetch(id, &from, 64 * 1024, |_| {}).await.unwrap();
             let refused: Vec<_> = receiver
                 .failures()
-                .iter()
+                .keys()
                 .map(ToString::to_string)
                 .collect();
             assert_eq!(refused, [closed.id()]);
             for node in [receiver, open, closed] {
                 node.shutdown().await.unwrap();
             }
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn a_provider_cut_while_it_sends_keeps_its_place() {
+        use iroh::protocol::ProtocolHandler;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            // Far more than one stream may have in flight, so the cut always comes in time.
+            let bytes = vec![7; 8 * 1024 * 1024];
+            let store = iroh_blobs::store::mem::MemStore::new();
+            store.blobs().add_slice(&bytes).await.unwrap();
+            let (endpoint, first) = bare_endpoint().await;
+            let (sending, connection) = tokio::sync::watch::channel(None);
+            let restarted = tokio::spawn(async move {
+                let connection = endpoint.accept().await.unwrap().await.unwrap();
+                sending.send_replace(Some(connection.clone()));
+                let _ = BlobsProtocol::new(&store, None).accept(connection).await;
+                // Tell the receiver, as a worker that hands over does.
+                endpoint.close().await;
+            });
+            let (second, id, served) = flaky_provider(&bytes, 0).await;
+            let home = tempfile::tempdir().unwrap();
+            let receiver = Node::open(home.path(), true).await.unwrap();
+            receiver
+                .fetch(id, &[first, second], bytes.len() as u64, |event| {
+                    if let (Transfer::Progress(1..), Some(sending)) = (event, &*connection.borrow())
+                    {
+                        sending.close(0u32.into(), b"restarting");
+                    }
+                })
+                .await
+                .unwrap();
+            assert!(receiver.failures().is_empty());
+            receiver.shutdown().await.unwrap();
+            restarted.await.unwrap();
+            assert_eq!(served.await.unwrap(), 1, "the second one finished the file");
         })
         .await
         .unwrap();
