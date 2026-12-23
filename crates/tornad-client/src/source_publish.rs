@@ -1,4 +1,4 @@
-use crate::{Client, ContentId, Entry, Error, Pointer, Source};
+use crate::{Client, ContentId, Entry, Error, Installed, Pointer, Source};
 use std::{collections::HashSet, path::Path, time::SystemTime};
 use tornad_catalog::write_snapshot;
 use tornad_core::{FIXTURE_SECRET, next_seq, public_key};
@@ -105,28 +105,42 @@ impl Client {
             .map(str::to_owned)
     }
 
-    /// Everything this home publishes. `seed` offers it from the store, installed or not.
-    pub(crate) fn published(&self) -> HashSet<ContentId> {
+    /// Everything this home publishes, except the releases that it does not share. `seed` offers
+    /// it from the store, installed or not.
+    pub(crate) fn published(&self, installed: &[Installed]) -> Result<HashSet<ContentId>, Error> {
         let mut published = HashSet::new();
         for source in self.sources() {
-            let Ok(Some(pointer)) = self.saved_pointer(&source) else {
+            // Publishing writes this file. Another source keeps nothing here.
+            if !self
+                .paths
+                .packet(&source)
+                .with_extension("preview")
+                .exists()
+            {
+                continue;
+            }
+            let saved = self.saved_catalog(&source).map_err(|e| {
+                let problem = self.catalog_problem(&source, &e);
+                Error::Invalid(format!("{problem}, then remove the model"))
+            })?;
+            let Some((pointer, _, entries)) = saved else {
                 continue;
             };
             if self.local_preview(&source, pointer.catalog).is_none() {
                 continue;
             }
-            let snapshot = self
-                .paths
-                .snapshots()
-                .join(format!("{}.sqlite", pointer.catalog));
-            // An unreadable catalog publishes nothing, and `seed` says so.
-            let entries = tornad_catalog::Catalog::open(&snapshot).and_then(|c| c.entries());
-            for entry in entries.into_iter().flatten() {
-                published.extend(entry.manifest.id());
-                published.extend(entry.manifest.files.iter().map(|file| file.hash));
+            for Entry { manifest, .. } in entries {
+                let id = manifest.id()?;
+                if !installed
+                    .iter()
+                    .any(|e| e.id == id && e.shared == Some(false))
+                {
+                    published.insert(id);
+                    published.extend(manifest.files.iter().map(|file| file.hash));
+                }
             }
         }
-        published
+        Ok(published)
     }
 
     /// Share the configured signer without reopening its private key.

@@ -234,8 +234,9 @@ Quit Studio or stop foreground seeding before using another client on that home.
 Default downloads are managed beneath the data directory. Custom `-o` directories
 are user-owned and never removed by `tornad remove`. Remove deletes managed exports,
 registry entries and the stored files that no other installation uses and this home
-does not publish, so the disk gets the space back. It also clears what a stopped
-download left. `get` refuses a model that would leave less than 1 GB free.
+does not publish, so the disk gets the space back. A release kept private does not
+count as published. Remove also clears what a stopped download left. `get` refuses a
+model that would leave less than 1 GB free.
 `seed [ids...]` narrows the installations to verify and serve. Locally published
 releases and enabled catalog snapshots can also be served.
 The CLI never executes downloaded models.

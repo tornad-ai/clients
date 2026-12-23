@@ -151,11 +151,12 @@ directories remain user-owned.
 store holds: the manifests and files of installed models that are shared, the saved
 catalogs of enabled sources, and the complete versions of a catalog signed here with
 `source publish` or of a mirror report given with `--report`. It checks installed files
-against their hashes first, because people can edit them. Optional model ids narrow the
-installed models. Setting a model private leaves out its files, unless another shared
-model uses them. `seed` also republishes the packets of enabled sources every 30 minutes.
-`remove` deletes the blobs no other installation uses. Still, never import private
-content into a node that will be seeded publicly.
+against their hashes first, because people can edit them, and published files with a
+later date than their publication. Optional model ids narrow the installed models.
+Setting a model private leaves out its files, unless another shared model uses them.
+`seed` also republishes the packets of enabled sources every 30 minutes.
+`remove` deletes the blobs that no other installation uses and that this home does not
+publish. Still, never import private content into a node that will be seeded publicly.
 
 Browsers download from the same seeders over WebRTC, under the same list. See
 [browser downloads](network-testing.md#browser-downloads-experimental).

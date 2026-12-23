@@ -1,4 +1,4 @@
-use crate::{Error, identity, network};
+use crate::{Error, file, identity, network};
 use futures_lite::StreamExt;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
@@ -16,7 +16,7 @@ use iroh_blobs::{
         GcConfig, ProtectOutcome,
         fs::{
             FsStore,
-            options::{InlineOptions, Options},
+            options::{InlineOptions, Options, PathOptions},
         },
     },
     util::connection_pool,
@@ -31,7 +31,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tornad_core::ContentId;
 
 /// Time without new verified bytes that a fetch tolerates.
@@ -248,7 +248,7 @@ impl Node {
             .blobs()
             .add_path(std::path::absolute(path)?)
             .await
-            .map_err(network)?;
+            .map_err(storage)?;
         if tag.hash.as_bytes() != &expected.bytes() {
             return Err(Error::Invalid(format!(
                 "file hash mismatch: {}",
@@ -268,6 +268,14 @@ impl Node {
     pub async fn retain_file(&self, path: &Path, expected: ContentId) -> Result<(), Error> {
         let anchor = self.exports.join(expected.to_string());
         std::fs::create_dir_all(&self.exports)?;
+        // An older link can lead to another file, which someone changed since. The store must
+        // not see it: it would remember this path for the bytes that are there now.
+        if let Ok(linked) = std::fs::metadata(&anchor)
+            && file::file_state(&linked) != file::file_state(&std::fs::metadata(path)?)
+            && file::hash_file(tokio::fs::File::open(&anchor).await?).await? != expected
+        {
+            std::fs::remove_file(&anchor).map_err(|e| kept(&anchor, &e))?;
+        }
         let created = match std::fs::hard_link(path, &anchor) {
             Ok(()) => true,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
@@ -288,9 +296,12 @@ impl Node {
                     format: iroh_blobs::BlobFormat::Raw,
                 })
                 .await
-                .map_err(network)?;
+                .map_err(storage)?;
             if tag.hash.as_bytes() != &expected.bytes() {
-                return Err(Error::Invalid("retained file hash mismatch".into()));
+                return Err(Error::Invalid(format!(
+                    "{} changed while it was read",
+                    path.display()
+                )));
             }
             self.store
                 .tags()
@@ -507,7 +518,7 @@ impl Node {
         self.export_anchor(id, &anchor).await?;
         match std::fs::hard_link(&anchor, &path) {
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-                copy(&anchor, &path).await?;
+                file::copy(&anchor, &path).await?;
             }
             linked => linked?,
         }
@@ -544,15 +555,38 @@ impl Node {
         Ok(matches!(status, BlobStatus::Complete { .. }))
     }
     /// Delete these blobs, complete or partial, from the store at `root` with their tags and
-    /// export anchors, so their bytes leave the disk. Other blobs are untouched.
-    ///
-    /// iroh-blobs deletes only through garbage collection, so one collection runs with every
-    /// other blob protected. Open no node on `root` meanwhile.
+    /// export anchors, so their bytes leave the disk. Other blobs are untouched. Open no node
+    /// on `root` meanwhile.
     pub async fn purge(root: &Path, ids: &[ContentId]) -> Result<(), Error> {
-        if ids.is_empty() {
+        Self::collect(root, ids).await?;
+        match unlink(root, ids).pop() {
+            Some((link, e)) => Err(kept(&link, &e)),
+            None => Ok(()),
+        }
+    }
+    /// Stop using links to files that someone changed. The blobs are then missing, except
+    /// those of which the store has a copy of its own. Open no node on `root` meanwhile.
+    ///
+    /// Returns the links that could not be deleted. Only [`Self::retain_file`] replaces them.
+    pub async fn forget_links(
+        root: &Path,
+        ids: &[ContentId],
+    ) -> Result<Vec<(PathBuf, std::io::Error)>, Error> {
+        let store = PathOptions::new(&root.join("blobs"));
+        let own = |id: &ContentId| store.data_path(&Hash::from_bytes(id.bytes())).exists();
+        let linked: Vec<_> = ids.iter().copied().filter(|id| !own(id)).collect();
+        Self::collect(root, &linked).await?;
+        Ok(unlink(root, ids))
+    }
+    /// iroh-blobs deletes only through garbage collection, so one collection runs with every
+    /// other blob protected.
+    async fn collect(root: &Path, ids: &[ContentId]) -> Result<(), Error> {
+        let hashes = ids.iter().map(|id| Hash::from_bytes(id.bytes()));
+        // The store always has the empty blob, so waiting for its end would never end.
+        let doomed: HashSet<Hash> = hashes.filter(|hash| *hash != Hash::EMPTY).collect();
+        if doomed.is_empty() {
             return Ok(());
         }
-        let doomed: HashSet<Hash> = ids.iter().map(|id| Hash::from_bytes(id.bytes())).collect();
         let keep: Arc<OnceLock<HashSet<Hash>>> = Arc::default();
         let done = Arc::new(AtomicBool::new(false));
         let (protect, finished) = (keep.clone(), done.clone());
@@ -620,15 +654,7 @@ impl Node {
         .await;
         let shutdown = store.shutdown().await.map_err(network);
         result?;
-        shutdown?;
-        // Referenced exports point at these anchors; the store never deletes external files.
-        for id in ids {
-            match std::fs::remove_file(root.join("exports").join(id.to_string())) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-        }
-        Ok(())
+        shutdown
     }
     /// Stop accepting connections and flush the persistent store.
     pub async fn shutdown(self) -> Result<(), Error> {
@@ -637,13 +663,29 @@ impl Node {
     }
 }
 
-/// Copy in small steps, so that a stopped download does not wait for the end of a large file.
-async fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
-    let from = tokio::fs::File::open(from).await?;
-    let mut from = tokio::io::BufReader::with_capacity(1024 * 1024, from);
-    let mut to = tokio::fs::File::create(to).await?;
-    tokio::io::copy_buf(&mut from, &mut to).await?;
-    to.flush().await
+/// Referenced exports point at these anchors; the store never deletes external files. Returns
+/// those that stay, for example because another program uses the file on Windows.
+fn unlink(root: &Path, ids: &[ContentId]) -> Vec<(PathBuf, std::io::Error)> {
+    let links = ids
+        .iter()
+        .map(|id| root.join("exports").join(id.to_string()));
+    links
+        .filter_map(|link| match std::fs::remove_file(&link) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some((link, e)),
+            _ => None,
+        })
+        .collect()
+}
+/// The first cause, such as a full disk. The store's own message is only "Error::Io".
+fn storage(e: impl std::error::Error) -> Error {
+    let mut cause: &dyn std::error::Error = &e;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    Error::Invalid(cause.to_string())
+}
+fn kept(link: &Path, e: &std::io::Error) -> Error {
+    Error::Invalid(format!("cannot delete {}: {e}", link.display()))
 }
 
 #[cfg(test)]
@@ -687,6 +729,62 @@ mod tests {
             assert!(read == if linked { changed } else { original });
             assert_eq!(Node::links(size), linked);
         }
+        node.shutdown().await.unwrap();
+    }
+
+    /// An edit in place reaches the link, and an interrupted repair can leave it behind.
+    #[tokio::test]
+    async fn a_link_to_a_changed_file_is_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let node = Node::open(&home.path().join("node"), true).await.unwrap();
+        let [first, second] = ["first", "second"].map(|name| home.path().join(name));
+        let [original, changed] = [1, 2].map(|byte| vec![byte; 64 * 1024]);
+        let id = ContentId::of(&original);
+        for path in [&first, &second] {
+            std::fs::write(path, &original).unwrap();
+        }
+        node.retain_file(&first, id).await.unwrap();
+        std::fs::write(&first, &changed).unwrap();
+        assert!(node.retain_file(&first, id).await.is_err());
+        node.retain_file(&second, id).await.unwrap();
+        assert!(node.read(id, 1 << 20).await.unwrap() == original);
+        // A good link stays, although this copy is another file.
+        std::fs::write(&first, &original).unwrap();
+        node.retain_file(&first, id).await.unwrap();
+        std::fs::write(&first, &changed).unwrap();
+        assert!(node.read(id, 1 << 20).await.unwrap() == original);
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_link_keeps_the_own_copy_of_the_store() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("node");
+        let link = |id: ContentId| root.join("exports").join(id.to_string());
+        let [own, linked] = [1, 2].map(|byte| vec![byte; 64 * 1024]);
+        let node = Node::open(&root, true).await.unwrap();
+        let own = node.import_bytes(&own).await.unwrap();
+        let path = home.path().join("file");
+        std::fs::write(&path, &linked).unwrap();
+        let linked = ContentId::of(&linked);
+        node.retain_file(&path, linked).await.unwrap();
+        node.shutdown().await.unwrap();
+
+        std::fs::write(link(own), b"changed").unwrap();
+        let ids = [own, linked];
+        assert!(Node::forget_links(&root, &ids).await.unwrap().is_empty());
+        assert!(!ids.into_iter().any(|id| link(id).exists()));
+        let node = Node::open(&root, true).await.unwrap();
+        assert!(node.has(own).await.unwrap());
+        assert!(!node.has(linked).await.unwrap());
+        node.shutdown().await.unwrap();
+
+        // Nothing can delete the empty blob, which a model can have.
+        let ids = [own, ContentId::of(b"")];
+        let purge = tokio::time::timeout(Duration::from_secs(30), Node::purge(&root, &ids));
+        purge.await.unwrap().unwrap();
+        let node = Node::open(&root, true).await.unwrap();
+        assert!(!node.has(own).await.unwrap());
         node.shutdown().await.unwrap();
     }
 

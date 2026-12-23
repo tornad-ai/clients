@@ -349,15 +349,17 @@ async fn a_model_changed_by_hand_does_not_stop_the_others() {
     assert!(warnings[0].starts_with("Not shared: Demo/Deleted is not in"));
     assert!(warnings[1].starts_with("Not shared: Demo/Edited is damaged"));
     // Asking for this model alone still fails: there is nothing else to serve.
-    let asked = client
-        .seed(
-            &["Demo/Deleted".into()],
-            None,
-            std::future::pending(),
-            |_| {},
-        )
-        .await;
-    assert!(asked.is_err());
+    let named = ["Demo/Edited".to_string()];
+    let asked = client.seed(&named, None, std::future::pending(), |_| {});
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(SOON), asked).await;
+    assert!(asked.unwrap().is_err());
+
+    // Stop also works while the files are read.
+    let stop = tokio::task::yield_now;
+    client.seed(&named, None, stop(), |_| {}).await.unwrap();
+    let (id, none) = (edited.id.share_id(), |_| {});
+    let stopped = client.get_until(&id, None, &[], None, stop(), none).await;
+    assert!(matches!(stopped, Err(tornad_client::Error::Cancelled)));
 }
 
 /// People keep a second copy to try changes. The installed one still goes out.
@@ -443,6 +445,31 @@ async fn a_changed_file_is_not_offered_by_a_publication_either() {
     assert_eq!(warnings.await.unwrap().len(), 1);
 }
 
+/// Nobody installed this model, so only the date of the file tells that it changed.
+#[tokio::test]
+async fn a_publication_changed_in_place_must_be_published_again() {
+    let home = tempfile::tempdir().unwrap();
+    let mut client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
+    let folder = home.path().join("folder");
+    publish(&mut client, &folder, b"{}").await;
+    let changed = [b"GGUF".to_vec(), weights(2)].concat();
+    // Filesystems count in steps of some milliseconds.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    std::fs::write(folder.join("Model/weights.gguf"), &changed).unwrap();
+    let warnings = while_serving(&client, async |address| {
+        let published = ContentId::of(&original());
+        assert!(!received(address, published, REFUSED).await);
+    });
+    let expected =
+        "mine/Model: a file changed after it was published, skipping release; publish again";
+    assert_eq!(warnings.await.unwrap(), [expected]);
+    publish(&mut client, &folder, b"{}").await;
+    let warnings = while_serving(&client, async |address| {
+        assert!(received(address, ContentId::of(&changed), SOON).await);
+    });
+    assert_eq!(warnings.await.unwrap(), [""; 0]);
+}
+
 /// `remove` is part of the advice, and the store can have the only copy of a publication.
 #[tokio::test]
 async fn removing_a_damaged_release_keeps_what_this_home_publishes() {
@@ -466,6 +493,80 @@ async fn removing_a_damaged_release_keeps_what_this_home_publishes() {
     assert_ne!(second.id, first.id);
     client.remove("mine/Model").await.unwrap();
     assert_shared(&client, &first.manifest.files[1]).await;
+}
+
+/// Its files stay stored for the publication only if it may offer them.
+#[tokio::test]
+async fn removing_a_private_release_does_not_share_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mut client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
+    publish(&mut client, &home.path().join("folder"), b"{}").await;
+    let model = get_mine(&client).await;
+    client.set_model_sharing(model.id, false).unwrap();
+    client.remove("mine/Model").await.unwrap();
+    let warnings = while_serving(&client, async |address| {
+        for id in model
+            .manifest
+            .files
+            .iter()
+            .map(|f| f.hash)
+            .chain([model.id])
+        {
+            assert!(!received(address.clone(), id, REFUSED).await);
+        }
+    });
+    let warnings = warnings.await.unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].ends_with("is unavailable, skipping release"));
+}
+
+#[tokio::test]
+async fn the_catalog_of_someone_else_keeps_no_files() {
+    let home = tempfile::tempdir().unwrap();
+    let mut client = Client::open(Paths::at(home.path()), true).unwrap();
+    let model = install(&client, "Demo/Model", &weights(1)).await;
+    let secret = [42; 32];
+    client
+        .add_source(Source {
+            name: "team".into(),
+            public_key: ContentId::from_bytes(tornad_core::public_key(&secret)),
+            enabled: true,
+            priority: 100,
+        })
+        .unwrap();
+    let entry = Entry {
+        manifest: model.manifest.clone(),
+        metadata: None,
+        providers: Vec::new(),
+        published: 0,
+    };
+    let mirror = "https://example.com/catalogs/".to_string();
+    client
+        .publish_index("team", &secret, &[entry], &[mirror])
+        .await
+        .unwrap();
+    client.remove("Demo/Model").await.unwrap();
+    let node = Node::open(&home.path().join("data/node"), true).await;
+    let node = node.unwrap();
+    assert!(!node.has(model.manifest.files[0].hash).await.unwrap());
+    node.shutdown().await.unwrap();
+}
+
+/// Publishers take an earlier text back, for example from git.
+#[tokio::test]
+async fn a_publication_can_go_back_to_an_earlier_file() {
+    let home = tempfile::tempdir().unwrap();
+    let mut client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
+    let folder = home.path().join("folder");
+    let config = folder.join("Model/config.json");
+    let [one, two] = [b"{\"a\": 1}", b"{\"a\": 2}"];
+    publish(&mut client, &folder, one).await;
+    let first = get_mine(&client).await;
+    publish(&mut client, &folder, two).await;
+    replace(&config, one);
+    publish(&mut client, &folder, one).await;
+    assert_eq!(get_mine(&client).await.id, first.id);
+    assert_shared(&client, &first.manifest.files[0]).await;
 }
 
 #[tokio::test]
@@ -556,6 +657,48 @@ async fn a_model_without_access_is_not_a_damaged_model() {
     assert!(warnings[0].ends_with(')'), "{warnings:?}");
 }
 
+/// The system can refuse to delete a file: locked on macOS, in use on Windows.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_that_cannot_be_deleted_stops_only_its_model() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let client = Client::open(Paths::at(home.path()), true).unwrap();
+    let [one, two] = [("Demo/One", 1), ("Demo/Two", 2)];
+    let one = install(&client, one.0, &weights(one.1)).await;
+    let two = install(&client, two.0, &weights(two.1)).await;
+    let (path, file) = (one.path.join("weights.bin"), &one.manifest.files[0]);
+    let links = home.path().join("data/node/exports");
+    let lock = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&links, mode).unwrap();
+    };
+    let shared = async || {
+        let run = while_serving(&client, async |address: String| {
+            assert!(received(address.clone(), two.manifest.files[0].hash, SOON).await);
+            assert!(!received(address, file.hash, REFUSED).await);
+        });
+        run.await.unwrap()
+    };
+
+    std::fs::write(&path, weights(3)).unwrap();
+    lock(0o555);
+    let damaged = shared().await;
+    replace(&path, &weights(1));
+    let stuck = shared().await;
+    lock(0o755);
+    assert_eq!(damaged.len(), 1, "{damaged:?}");
+    assert!(damaged[0].starts_with("Not shared: Demo/One is damaged"));
+    let expected = format!(
+        "Not shared: Demo/One: the store cannot use {} (cannot delete {}: ",
+        path.display(),
+        links.join(file.hash.to_string()).display()
+    );
+    assert_eq!(stuck.len(), 1, "{stuck:?}");
+    assert!(stuck[0].starts_with(&expected), "{stuck:?}");
+    assert_shared(&client, file).await;
+}
+
 #[tokio::test]
 async fn an_unreadable_saved_catalog_does_not_stop_sharing() {
     let home = tempfile::tempdir().unwrap();
@@ -577,14 +720,15 @@ async fn an_unreadable_saved_catalog_does_not_stop_sharing() {
         .unwrap();
     let data = home.path().join("data");
     let snapshot = data.join(format!("catalogs/{}.sqlite", signed.pointer.catalog));
-    std::fs::remove_file(snapshot).unwrap();
+    std::fs::remove_file(&snapshot).unwrap();
 
     let warnings = while_serving(&client, async |address| {
         assert!(received(address, kept.manifest.files[0].hash, SOON).await);
     });
     let warnings = warnings.await.unwrap();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].starts_with("team: saved catalog unreadable (filesystem error: "));
+    let named = warnings[0].contains(&snapshot.display().to_string());
+    assert!(warnings[0].starts_with("team: saved catalog unreadable (") && named);
     assert!(warnings[0].ends_with("; update this source"));
     // What an update does once it has the bytes.
     let update = || client.import_snapshot("team", &signed.packet, &signed.snapshot);
@@ -606,7 +750,9 @@ async fn an_unreadable_saved_catalog_does_not_stop_sharing() {
 async fn an_unreadable_catalog_of_this_home_says_that_its_models_are_not_shared() {
     let home = tempfile::tempdir().unwrap();
     let mut client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
-    publish(&mut client, &home.path().join("folder"), b"{}").await;
+    let folder = home.path().join("folder");
+    publish(&mut client, &folder, b"{}").await;
+    let model = get_mine(&client).await;
     std::fs::remove_dir_all(home.path().join("home/data/catalogs")).unwrap();
     let warnings = while_serving(&client, async |_| {}).await.unwrap();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -614,6 +760,14 @@ async fn an_unreadable_catalog_of_this_home_says_that_its_models_are_not_shared(
         warnings[0].ends_with("what you publish there is not shared; publish again"),
         "{warnings:?}"
     );
+    // Nothing says which files to keep, and these can be the last ones.
+    let refused = client.remove("mine/Model").await.unwrap_err().to_string();
+    let expected = format!("{}, then remove the model", warnings[0]);
+    assert_eq!(refused, expected);
+    assert!(model.path.join("weights.gguf").exists());
+    publish(&mut client, &folder, b"{}").await;
+    client.remove("mine/Model").await.unwrap();
+    assert_shared(&client, &model.manifest.files[1]).await;
 }
 
 /// What getting an installed model again says about it.
@@ -684,29 +838,34 @@ async fn following_the_advice_repairs_an_installation() {
 /// Nothing may suggest a change in this folder: it has a good model.
 #[tokio::test]
 async fn a_folder_used_again_for_another_version_is_not_damaged() {
-    let home = tempfile::tempdir().unwrap();
-    let client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
-    let origin = Origin::new().await;
-    let folder = home.path().join("current");
-    let one = origin.offer("Demo/Model", "1", &weights(1)).await;
-    let two = origin.offer("Demo/Model", "2", &weights(2)).await;
-    origin.get(&client, one, Some(&folder)).await;
-    std::fs::remove_dir_all(&folder).unwrap();
-    let current = origin.get(&client, two, Some(&folder)).await;
-    origin.node.shutdown().await.unwrap();
+    // Two releases can also have the same label.
+    for version in ["2", "1"] {
+        let home = tempfile::tempdir().unwrap();
+        let client = Client::open(Paths::at(&home.path().join("home")), true).unwrap();
+        let origin = Origin::new().await;
+        let folder = home.path().join("current");
+        let one = origin.offer("Demo/Model", "1", &weights(1)).await;
+        let two = origin.offer("Demo/Model", version, &weights(2)).await;
+        origin.get(&client, one, Some(&folder)).await;
+        std::fs::remove_dir_all(&folder).unwrap();
+        let current = origin.get(&client, two, Some(&folder)).await;
+        origin.node.shutdown().await.unwrap();
 
-    let warnings = while_serving(&client, async |_| {}).await.unwrap();
-    let expected = format!(
-        "Not shared: Demo/Model@1 is no longer in {}: Demo/Model@2 is. Remove Demo/Model@1 if you do not need it",
-        folder.display()
-    );
-    assert_eq!(warnings, [expected]);
-    client.remove("Demo/Model@1").await.unwrap();
-    assert_shared(&client, &current.manifest.files[0]).await;
-    assert_eq!(
-        std::fs::read(folder.join("weights.bin")).unwrap(),
-        weights(2)
-    );
+        let warnings = while_serving(&client, async |_| {}).await.unwrap();
+        let [old, new] = match version {
+            "2" => ["Demo/Model@1".into(), "Demo/Model@2".into()],
+            _ => [one.share_id(), two.share_id()],
+        };
+        let expected = format!(
+            "Not shared: {old} is no longer in {}: {new} is. Remove {old} if you do not need it",
+            folder.display()
+        );
+        assert_eq!(warnings, [expected]);
+        client.remove(&old).await.unwrap();
+        assert_shared(&client, &current.manifest.files[0]).await;
+        let left = std::fs::read(folder.join("weights.bin")).unwrap();
+        assert!(left == weights(2));
+    }
 }
 
 /// The versions of a model have files in common, and people edit a config in place.

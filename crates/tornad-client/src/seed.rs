@@ -1,6 +1,12 @@
-use crate::{Client, ContentId, Entry, Error, Event, Manifest, ModelRef, Pointer, Source};
+use crate::{
+    Client, ContentId, Entry, Error, Event, Installed, Manifest, ModelRef, Pointer, Source,
+};
 use std::collections::{BTreeSet, HashSet};
-use std::{future::Future, path::Path, time::Duration};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 use tornad_net::{Node, SourceDiscovery};
 
 impl Client {
@@ -86,21 +92,22 @@ impl Client {
                     Err(e) if !selectors.is_empty() => return Err(e),
                     // One damaged model must not stop the others.
                     Err(e) => {
-                        edited.extend(self.edited(&entry.manifest).await);
+                        edited.extend(self.edited(&entry.manifest, None).await);
                         damaged.push((entry.id, e));
                     }
                 }
             }
             Ok((intact, damaged, edited))
         };
-        let (intact, damaged, edited) = tokio::select! {
+        let (intact, mut damaged, edited) = tokio::select! {
             biased;
             () = &mut until => return Ok(()),
             checked = check => checked?,
         };
         // Other models, mirrors and publications can have the same files. The store forgets
         // them, which it can only do while it is closed, and takes those of an intact model.
-        Node::purge(&self.paths.node(), &edited).await?;
+        // That also replaces a link which could not be deleted here.
+        Node::forget_links(&self.paths.node(), &edited).await?;
         let node = Node::seeder_with(
             &self.paths.node(),
             self.local_only,
@@ -111,16 +118,11 @@ impl Client {
         let service = async {
             let mut allowed = SharedSet::default();
             for entry in intact {
-                node.import_bytes(&entry.manifest.bytes()?).await?;
-                for file in &entry.manifest.files {
-                    // check_installed checked mutable exports. Keep the stable reference
-                    // when present; rebuild a missing cache with a link, never another copy.
-                    if node.fetch(file.hash, &[], file.size, |_| {}).await.is_err() {
-                        node.retain_file(&entry.path.join(&file.path), file.hash)
-                            .await?;
-                    }
+                match keep(&node, &entry).await {
+                    Ok(()) => allowed.add(entry.id, &entry.manifest),
+                    Err(e) if !selectors.is_empty() => return Err(e),
+                    Err(e) => damaged.push((entry.id, e)),
                 }
-                allowed.add(entry.id, &entry.manifest);
             }
             if let Some(report) = report {
                 for entry in super::mirror::report_entries(report)? {
@@ -150,6 +152,8 @@ impl Client {
                     // A remote catalog cannot grant access to local files. Only a
                     // locally signed publication with this exact snapshot can do so.
                     let published_here = self.local_preview(&source, pointer.catalog).is_some();
+                    let published = Duration::from_micros(pointer.seq);
+                    let published = SystemTime::UNIX_EPOCH.checked_add(published);
                     let mut catalog = BTreeSet::new();
                     for entry in entries {
                         let id = entry.manifest.id()?;
@@ -158,9 +162,17 @@ impl Client {
                             && !excluded.contains(&id)
                             && !allowed.versions.contains(&id)
                         {
-                            allowed
-                                .add_mirror(&node, &entry.manifest, &mut emit)
-                                .await?;
+                            let manifest = &entry.manifest;
+                            if self.edited(manifest, published).await.is_empty() {
+                                allowed.add_mirror(&node, manifest, &mut emit).await?;
+                            } else {
+                                emit(Event::Warning {
+                                    message: format!(
+                                        "{}: a file changed after it was published, skipping release; publish again",
+                                        manifest.name
+                                    ),
+                                });
+                            }
                         }
                     }
                     targets.extend(super::report::Target::new(
@@ -235,7 +247,7 @@ impl Client {
 
     /// What an unreadable catalog stops, and how to get it back. Models installed from it stay
     /// shared: only a publication needs the catalog that lists it.
-    fn catalog_problem(&self, source: &Source, e: &Error) -> String {
+    pub(crate) fn catalog_problem(&self, source: &Source, e: &Error) -> String {
         let (name, packet) = (&source.name, self.paths.packet(source));
         let (effect, repair) = if packet.with_extension("preview").exists() {
             (", so what you publish there is not shared", "publish again")
@@ -250,12 +262,11 @@ impl Client {
         format!("{name}: saved catalog unreadable ({e}){effect}; {first}{repair}")
     }
 
-    /// Put the saved snapshot of `source`, if any, in the store and list its versions.
-    async fn import_catalog(
+    /// The saved snapshot of `source`, if any, and the versions it lists.
+    pub(crate) fn saved_catalog(
         &self,
-        node: &Node,
         source: &Source,
-    ) -> Result<Option<(Pointer, Vec<Entry>)>, Error> {
+    ) -> Result<Option<(Pointer, PathBuf, Vec<Entry>)>, Error> {
         let Some(pointer) = self.saved_pointer(source)? else {
             return Ok(None);
         };
@@ -263,12 +274,38 @@ impl Client {
             .paths
             .snapshots()
             .join(format!("{}.sqlite", pointer.catalog));
-        // The store's own error for a missing file names nothing.
-        std::fs::metadata(&snapshot)?;
-        node.import_file(&snapshot, pointer.catalog).await?;
         let entries = tornad_catalog::Catalog::open(&snapshot)?.entries()?;
+        Ok(Some((pointer, snapshot, entries)))
+    }
+    /// Put this snapshot in the store.
+    async fn import_catalog(
+        &self,
+        node: &Node,
+        source: &Source,
+    ) -> Result<Option<(Pointer, Vec<Entry>)>, Error> {
+        // The store's own error for a missing file names nothing, so list it first.
+        let Some((pointer, snapshot, entries)) = self.saved_catalog(source)? else {
+            return Ok(None);
+        };
+        node.import_file(&snapshot, pointer.catalog).await?;
         Ok(Some((pointer, entries)))
     }
+}
+
+/// Have the store offer the files of an intact installation, which were just checked. Keep the
+/// stable reference when present; rebuild a missing cache with a link, never another copy.
+async fn keep(node: &Node, entry: &Installed) -> Result<(), Error> {
+    node.import_bytes(&entry.manifest.bytes()?).await?;
+    for file in &entry.manifest.files {
+        if node.fetch(file.hash, &[], file.size, |_| {}).await.is_err() {
+            let path = entry.path.join(&file.path);
+            node.retain_file(&path, file.hash).await.map_err(|e| {
+                let (name, path) = (&entry.manifest.name, path.display());
+                Error::Invalid(format!("{name}: the store cannot use {path} ({e})"))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -311,7 +348,7 @@ impl SharedSet {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
+    SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or_default()

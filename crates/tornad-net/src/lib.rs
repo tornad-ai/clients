@@ -3,11 +3,13 @@
 mod browser;
 pub use browser::BrowserStats;
 mod discovery;
+mod file;
 mod identity;
 mod node;
 mod proof;
 mod sharing;
 pub use discovery::{SourceDiscovery, decode_packet, encode_packet};
+pub use file::{FileState, file_state, hash_file};
 pub use identity::{create_source_key, read_source_key};
 pub use node::{Node, Transfer};
 pub use proof::{PROOF_BLOCK, proof_blocks, verify_proof};

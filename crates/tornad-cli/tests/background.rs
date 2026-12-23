@@ -182,6 +182,12 @@ fn a_damaged_model_is_left_out_and_named_in_the_status() {
     assert_eq!(problems.len(), 1, "{status}");
     let problem = problems[0].as_str().unwrap();
     assert!(problem.contains("demo/tiny is damaged"), "{problem}");
+    let mut text = Command::new(env!("CARGO_BIN_EXE_tornad"));
+    text.current_dir(pod.0.path())
+        .env("TORNAD_HOME", "./home with spaces")
+        .args(["--local-only", "seed", "--status"]);
+    let text = String::from_utf8(text.output().unwrap().stdout).unwrap();
+    assert!(text.contains(problem), "{text}");
 
     pod.ok(&["remove", &ids[0]]);
     assert_eq!(pod.ready().get("problems"), None);
