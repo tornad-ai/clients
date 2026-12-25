@@ -698,25 +698,32 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("weights.bin");
         let bytes = vec![7; 8 << 20];
-        std::fs::write(&path, &bytes).unwrap();
-        // So that the edit has another date. Windows dates files in steps of 16 ms.
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let (original, proven) = (expected(&bytes), Proven::default());
-        let mut reading = std::pin::pin!(verify_file(&path, &original, &proven));
-        let mut steps = 0;
-        let read = std::future::poll_fn(|cx| {
-            steps += 1;
-            // A step reads one megabyte: the first bytes are read, the last ones are not.
-            if steps == 6 {
-                let mut file = std::fs::File::options().write(true).open(&path).unwrap();
-                std::io::Write::write_all(&mut file, b"edited").unwrap();
+        let original = expected(&bytes);
+        // One step can read several megabytes, so the reading may end before the edit.
+        for _ in 0..100 {
+            let proven = Proven::default();
+            std::fs::write(&path, &bytes).unwrap();
+            // So that the edit has another date. Windows dates files in steps of 16 ms.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut reading = std::pin::pin!(verify_file(&path, &original, &proven));
+            let mut steps = 0;
+            let read = std::future::poll_fn(|cx| {
+                steps += 1;
+                // By then the file is open and its first megabyte is read.
+                if steps == 4 {
+                    let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+                    std::io::Write::write_all(&mut file, b"edited").unwrap();
+                }
+                reading.as_mut().poll(cx)
+            });
+            read.await.unwrap();
+            if steps > 4 {
+                let edited = verify_file(&path, &original, &proven).await;
+                assert!(matches!(edited, Err(Error::Invalid(_))));
+                return;
             }
-            reading.as_mut().poll(cx)
-        });
-        read.await.unwrap();
-        assert!(steps > 6, "{steps}");
-        let edited = verify_file(&path, &original, &proven).await;
-        assert!(matches!(edited, Err(Error::Invalid(_))));
+        }
+        panic!("the reading always ends before the edit");
     }
 
     #[tokio::test]

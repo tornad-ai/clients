@@ -8,7 +8,7 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler},
 };
 use iroh_blobs::BlobsProtocol;
-use rtc_ice::mdns::MulticastDnsMode;
+use rtc::ice::mdns::MulticastDnsMode;
 pub use stats::BrowserStats;
 use std::{
     io,
@@ -37,6 +37,10 @@ const SETUP: Duration = Duration::from_secs(12);
 const PROBE: &str = "a=x-tornad-probe:1200\r\n";
 const SCTP_HEADERS: u32 = 12 + 16;
 
+/// Bytes in flight or waiting in the data channel. A page gets at most this much per round
+/// trip: 512 KiB would allow 5 MB/s at 100 ms. Chrome and Safari allow 4.5 MiB in flight.
+const SEND_BUFFER: u32 = 8 * 1024 * 1024;
+
 fn requests_probe(raw: &str, filtered: &str) -> bool {
     raw.strip_suffix(PROBE)
         .is_some_and(|sdp| sdp.ends_with("\r\n"))
@@ -54,16 +58,26 @@ fn append_probe(answer: &mut String) -> io::Result<()> {
     Ok(())
 }
 
+/// QUIC can only set the rate if it sees each loss. A channel that resends hides them.
+async fn shows_losses(dc: &dyn DataChannel) -> bool {
+    matches!(
+        (dc.ordered().await, dc.max_retransmits().await),
+        (Ok(false), Ok(Some(0)))
+    )
+}
+
+async fn answer_probe(dc: &dyn DataChannel) -> io::Result<()> {
+    dc.send(BytesMut::zeroed(PROBE_SIZE.into()))
+        .await
+        .map_err(invalid)
+}
+
 async fn probe_path(dc: &dyn DataChannel) -> io::Result<()> {
     while let Some(event) = dc.poll().await {
         match event {
             DataChannelEvent::OnOpen => {}
             DataChannelEvent::OnMessage(msg) if msg.data.as_ref() == [0] => {
-                // One response per negotiated channel, before any QUIC data.
-                return dc
-                    .send(BytesMut::zeroed(PROBE_SIZE.into()))
-                    .await
-                    .map_err(invalid);
+                return answer_probe(dc).await;
             }
             DataChannelEvent::OnBufferedAmountLow | DataChannelEvent::OnBufferedAmountHigh => {}
             _ => break,
@@ -167,7 +181,9 @@ impl ProtocolHandler for Browser {
                 ..Default::default()
             })
             .collect();
-        let mut settings = SettingEngineBuilder::new();
+        // QUIC alone sets the rate. An SCTP window smaller than the buffer would shrink for the
+        // same losses, then grow back by one packet per round trip.
+        let mut settings = SettingEngineBuilder::new().with_sctp_min_congestion_window(SEND_BUFFER);
         if probe {
             settings = settings.with_sctp_mtu(u32::from(PROBE_SIZE) + SCTP_HEADERS);
         }
@@ -186,7 +202,7 @@ impl ProtocolHandler for Browser {
             )
             .with_handler(events.clone())
             .with_udp_addrs(vec!["0.0.0.0:0"])
-            .with_data_channel_send_buffer_limit(512 * 1024)
+            .with_data_channel_send_buffer_limit(SEND_BUFFER as usize)
             .build()
             .await
             .map_err(invalid)?;
@@ -204,6 +220,9 @@ impl ProtocolHandler for Browser {
             send.write_all(text.as_bytes()).await.map_err(invalid)?;
             send.finish().map_err(invalid)?;
             let dc = incoming.recv().await.ok_or_else(|| invalid(()))?;
+            if !shows_losses(dc.as_ref()).await {
+                return Err(invalid(()));
+            }
             let link = if probe {
                 probe_path(dc.as_ref()).await?;
                 tornad_rtc::bind_probed(self.key.clone(), iroh_blobs::ALPN).await?
@@ -243,6 +262,11 @@ impl Browser {
         let receive = async {
             while let Some(event) = dc.poll().await {
                 match event {
+                    // The page asks again when the answer was lost. No QUIC packet is one byte.
+                    // Sending fails only on a closed channel, which ends this loop by itself.
+                    DataChannelEvent::OnMessage(msg) if probe && msg.data.as_ref() == [0] => {
+                        let _ = answer_probe(dc.as_ref()).await;
+                    }
                     DataChannelEvent::OnMessage(msg)
                         if !msg.data.is_empty() && msg.data.len() <= MAX_PACKET =>
                     {
@@ -310,6 +334,8 @@ mod tests {
     use super::*;
     use crate::sharing::Sharing;
     use iroh_blobs::{get::request::get_blob, store::mem::MemStore};
+    use std::collections::BTreeMap;
+    use tokio::time::{sleep, sleep_until};
     use tornad_core::ContentId;
 
     #[test]
@@ -345,6 +371,80 @@ mod tests {
     #[tokio::test]
     async fn legacy_channel_enforces_sharing() {
         check_channel(false).await;
+    }
+
+    /// A controller that halves its window for each loss takes more than 20 s here.
+    #[tokio::test]
+    async fn losses_do_not_slow_a_page_to_a_crawl() {
+        download(100, Duration::ZERO).await;
+    }
+
+    /// Every wake-up comes late. A pace that never catches up does not finish in time.
+    #[tokio::test]
+    async fn a_busy_computer_does_not_slow_a_page_to_a_crawl() {
+        download(u32::MAX, Duration::from_millis(20)).await;
+    }
+
+    /// 4 MiB over a line with a round trip of 60 ms, that loses one packet in `loss`. Every 5 ms,
+    /// the computer is `busy` with something else.
+    async fn download(loss: u32, busy: Duration) {
+        const ONE_WAY: Duration = Duration::from_millis(30);
+        const PACKET: Duration = Duration::from_micros(100);
+        let store = MemStore::new();
+        let data = vec![47; 4 * 1024 * 1024];
+        let file = store.blobs().add_slice(&data).await.unwrap();
+        let blobs = BlobsProtocol::new(&store, None);
+        let mut provider = tornad_rtc::bind_probed(SecretKey::generate(), iroh_blobs::ALPN)
+            .await
+            .unwrap();
+        let mut client = tornad_rtc::bind(SecretKey::generate(), None).await.unwrap();
+        let addr = tornad_rtc::provider(provider.endpoint.id());
+        let line = async {
+            let (mut sent, mut free) = (0, Instant::now());
+            let mut flying = BTreeMap::new();
+            loop {
+                let due = flying.first_key_value().map(|((due, _), _)| *due);
+                tokio::select! {
+                    Some(packet) = provider.outbound.recv() => {
+                        sent += 1;
+                        free = free.max(Instant::now()) + PACKET;
+                        if sent % loss != 0 {
+                            flying.insert((free + ONE_WAY, sent), (&client.inbound, packet));
+                        }
+                    }
+                    Some(packet) = client.outbound.recv() => {
+                        sent += 1;
+                        let due = Instant::now() + ONE_WAY;
+                        flying.insert((due, sent), (&provider.inbound, packet));
+                    }
+                    () = sleep_until(due.unwrap_or_else(Instant::now).into()), if due.is_some() => {
+                        let (_, (end, packet)) = flying.pop_first().unwrap();
+                        end.send(packet).await.unwrap();
+                    }
+                }
+            }
+        };
+        let work = async {
+            loop {
+                sleep(Duration::from_millis(5)).await;
+                std::thread::sleep(busy);
+            }
+        };
+        let serve = async {
+            let conn = provider.endpoint.accept().await.unwrap().await.unwrap();
+            blobs.accept(conn).await.unwrap();
+        };
+        let fetch = async {
+            let endpoint = &client.endpoint;
+            let conn = endpoint.connect(addr, iroh_blobs::ALPN).await.unwrap();
+            assert_eq!(get_blob(conn, file.hash).bytes().await.unwrap(), data);
+        };
+        tokio::select! {
+            _ = line => panic!("channel closed"),
+            _ = work => {}
+            _ = serve => panic!("provider stopped"),
+            result = timeout(SETUP, fetch) => result.unwrap(),
+        }
     }
 
     async fn check_channel(probed: bool) {
