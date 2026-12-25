@@ -2,11 +2,13 @@
 //! Keep control and content on separate endpoints so a failed ICE path cannot
 //! silently migrate a multi-gigabyte download to an iroh relay.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod rate;
 mod sdp;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
     endpoint::{
-        AckFrequencyConfig, presets,
+        AckFrequencyConfig, QuicTransportConfig, presets,
         transports::{CustomEndpoint, CustomSender, CustomTransport, RecvInfo, Transmit},
     },
 };
@@ -75,7 +77,7 @@ pub async fn bind_probed(key: SecretKey, alpn: &[u8]) -> io::Result<Link> {
 async fn bind_channel(key: SecretKey, accept: Option<&[u8]>, probed: bool) -> io::Result<Link> {
     let side = u8::from(accept.is_some());
     let (tx, rx) = mpsc::channel(512);
-    // Allow one additional WebRTC send buffer of bursts on the seeder.
+    // Hold the bursts of a seeder until its channel task runs.
     // 1024 full packets cost at most 1.2 MiB per probed connection.
     let (out, wire) = mpsc::channel(if probed { 1024 } else { 512 });
     let outbound_drops = Arc::default();
@@ -91,7 +93,13 @@ async fn bind_channel(key: SecretKey, accept: Option<&[u8]>, probed: bool) -> io
     let ep = ep.crypto_provider(Arc::new(browser::crypto()));
     #[cfg(not(target_arch = "wasm32"))]
     let ep = ep.clear_ip_transports();
-    let ep = if probed {
+    let mut transport = QuicTransportConfig::builder();
+    // Only native programs seed: the page's Wasm goes without this controller.
+    #[cfg(not(target_arch = "wasm32"))]
+    if accept.is_some() {
+        transport = transport.congestion_controller_factory(Arc::new(rate::ContentRate));
+    }
+    if probed {
         // The channel can deliver larger messages via fragmentation, so QUIC's
         // normal MTU discovery would immediately undo the alignment.
         // Each QUIC ACK crosses the data channel in the reverse direction.
@@ -99,17 +107,13 @@ async fn bind_channel(key: SecretKey, accept: Option<&[u8]>, probed: bool) -> io
         let mut acks = AckFrequencyConfig::default();
         acks.ack_eliciting_threshold(7u32.into())
             .max_ack_delay(Some(std::time::Duration::from_millis(5)));
-        ep.transport_config(
-            iroh::endpoint::QuicTransportConfig::builder()
-                .initial_mtu(PROBE_SIZE)
-                .mtu_discovery_config(None)
-                .ack_frequency_config(Some(acks))
-                .build(),
-        )
-    } else {
-        ep
-    };
+        transport = transport
+            .initial_mtu(PROBE_SIZE)
+            .mtu_discovery_config(None)
+            .ack_frequency_config(Some(acks));
+    }
     let endpoint = ep
+        .transport_config(transport.build())
         .secret_key(key)
         .alpns(accept.into_iter().map(<[u8]>::to_vec).collect())
         .add_custom_transport(Arc::new(p))

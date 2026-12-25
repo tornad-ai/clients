@@ -49,6 +49,11 @@ ts-rs = { version = "12.0.1", features = ["no-serde-warnings"] }
 url = "2"
 yaml-rust2 = { version = "0.13", default-features = false }
 
+# webrtc-rs 0.21.5 plus two changes to SCTP, see "Transfer rate" in docs/network-testing.md.
+# Go back to the published crate once a release has both.
+[patch.crates-io]
+rtc = { git = "https://github.com/tornad-ai/rtc", rev = "0adaf56329beb57d360b3f1c6856d9bb7c062389" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

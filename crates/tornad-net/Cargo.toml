@@ -14,8 +14,8 @@ workspace = true
 [dependencies]
 iroh.workspace = true
 tornad-rtc = { path = "../tornad-rtc", version = "0.2.0" }
-webrtc = "=0.21.4"
-rtc-ice = "=0.21.4"
+webrtc = "=0.21.5"
+rtc = "=0.21.5"
 async-trait = "0.1"
 bytes = "1"
 iroh-blobs.workspace = true

@@ -89,8 +89,9 @@ Never record SDP, site credentials or network addresses in test reports.
 A direct offer can end with the signaling attribute `a=x-tornad-probe:1200`.
 Both peers strip this attribute before passing SDP to WebRTC. An upgraded
 seeder echoes the attribute and sets the SCTP packet budget to 1,228 bytes.
-Before QUIC starts, the browser sends one zero byte. The seeder replies once
+Before QUIC starts, the browser sends one zero byte. The seeder replies
 with 1,200 zero bytes. This tests the download direction on the selected path.
+The browser can ask again if the reply was lost.
 Only then does the browser open the authenticated iroh connection. The seeder
 limits QUIC datagrams to 1,200 bytes so each fits in one SCTP DATA chunk.
 
@@ -105,6 +106,39 @@ and verify one new direct negotiation without the attribute before any TURN
 request or file write. A cancelled download must not reconnect. TURN uses the
 original settings. Test tunnel paths separately and record the result if the
 path changes after the probe.
+
+### Transfer rate
+
+QUIC alone sets the rate of a browser download, with BBR3. The pacer of noq 1.7 drops
+what a sender that wakes up late could not send, and BBR3 then takes the line for a
+slower one. On a busy computer, a page would crawl
+([noq issue 939](https://github.com/n0-computer/noq/issues/939)). The seeder therefore
+sends at once what it is late with, up to BBR3's window.
+
+BBR3 in noq 1.7 also stays 10 % below the line. The seeder makes up for it until the
+round trip grows by a quarter, the sign that data waits in the line. When two pages
+download at once, BBR3 still favors the one with the longer round trip.
+
+SCTP has a congestion window too. Under QUIC it would shrink for the same losses, then
+grow back by one packet per round trip. The seeder therefore never lets that window
+fall below its 8 MiB send buffer. The browser's own receive window still applies.
+
+QUIC must see each loss for this to be safe. The seeder closes a session whose data
+channel is ordered or resends messages.
+
+Two changes to the `rtc` crate make this possible. They come from a fork until a
+release of webrtc-rs contains both:
+
+- the minimum congestion window, which stock `rtc` cannot set;
+- one FORWARD TSN for all the packets given up on. The stock crate skips one per
+  round trip, which cannot keep up with a few losses in each.
+
+Compare two builds on the same simulated line, in turns and more than once. Cover a
+home uplink with a short queue (20 Mbit/s, 40 ms round trip, 50 ms of queue), a long
+line (200 Mbit/s, 80 ms), one packet lost in a thousand, packets out of order, a seeder
+on a busy computer, and two pages at different distances (50 Mbit/s, 20 and 60 ms, 100 ms
+of queue). Run each case in Chrome, Firefox and Safari. A page can also be the limit:
+compare the packets the line delivered with those the browser reports.
 
 ### Browser QUIC cipher preference
 
@@ -147,5 +181,5 @@ effort. A slow reader can miss updates. Share only lines beginning with
   `tx_drops` and `rx_drops` count local datagrams discarded by full queues.
 - `rtt_us` is the smoothed QUIC round trip. `cwnd` and `mtu` are the congestion
   window and QUIC datagram limit in bytes. `sctp_pending` samples outstanding
-  WebRTC bytes against a 524,288-byte send budget. Unavailable readings appear
+  WebRTC bytes against an 8,388,608-byte send budget. Unavailable readings appear
   as `-` or JSON null.
