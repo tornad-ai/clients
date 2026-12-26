@@ -93,7 +93,7 @@ impl Client {
                 };
                 // The store can link to another file than the installed one, when someone
                 // changed it and then put the original back.
-                edited.extend(self.edited(&entry.manifest, None).await);
+                edited.extend(self.edited(entry.present(), None).await);
                 match damage {
                     None => intact.push(entry),
                     // One damaged model must not stop the others.
@@ -122,7 +122,7 @@ impl Client {
             let mut allowed = SharedSet::default();
             for entry in intact {
                 match keep(&node, &entry).await {
-                    Ok(()) => allowed.add(entry.id, &entry.manifest),
+                    Ok(()) => allowed.add_installed(&entry),
                     Err(e) if !selectors.is_empty() => return Err(e),
                     Err(e) => damaged.push((entry.id, e)),
                 }
@@ -166,7 +166,7 @@ impl Client {
                             && !allowed.versions.contains(&id)
                         {
                             let manifest = &entry.manifest;
-                            if self.edited(manifest, published).await.is_empty() {
+                            if self.edited(&manifest.files, published).await.is_empty() {
                                 allowed.add_mirror(&node, manifest, &mut emit).await?;
                             } else {
                                 emit(Event::Warning {
@@ -303,7 +303,7 @@ impl Client {
 /// stable reference when present; rebuild a missing cache with a link, never another copy.
 async fn keep(node: &Node, entry: &Installed) -> Result<(), Error> {
     node.import_bytes(&entry.manifest.bytes()?).await?;
-    for file in &entry.manifest.files {
+    for file in entry.present() {
         if node.fetch(file.hash, &[], file.size, |_| {}).await.is_err() {
             let path = entry.path.join(&file.path);
             node.retain_file(&path, file.hash).await.map_err(|e| {
@@ -317,6 +317,8 @@ async fn keep(node: &Node, entry: &Installed) -> Result<(), Error> {
 
 #[derive(Default)]
 struct SharedSet {
+    /// Complete here. Only these are reported: an indexer counts a seeder, and sends readers to
+    /// it, for a whole version.
     versions: BTreeSet<ContentId>,
     hashes: HashSet<ContentId>,
 }
@@ -327,6 +329,13 @@ impl SharedSet {
         self.hashes.insert(id);
         self.hashes
             .extend(manifest.files.iter().map(|file| file.hash));
+    }
+    fn add_installed(&mut self, entry: &Installed) {
+        if entry.files.is_none() {
+            return self.add(entry.id, &entry.manifest);
+        }
+        self.hashes.insert(entry.id);
+        self.hashes.extend(entry.present().map(|file| file.hash));
     }
 
     // Mirrors store the files first. Authorize the manifest and its files only
@@ -359,4 +368,43 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_model_is_reported() {
+        let files = ["a", "b"].map(|path| crate::ModelFile {
+            path: path.into(),
+            size: 1,
+            hash: ContentId::of(path.as_bytes()),
+        });
+        let manifest = Manifest {
+            v: 1,
+            name: "Demo/Model".parse().unwrap(),
+            version: "1".into(),
+            license: "MIT".into(),
+            description: String::new(),
+            files: files.to_vec(),
+            upstream: None,
+        };
+        let mut entry = Installed {
+            id: manifest.id().unwrap(),
+            manifest,
+            path: PathBuf::new(),
+            managed: true,
+            shared: Some(true),
+            files: Some(vec!["b".into()]),
+        };
+        let mut shared = SharedSet::default();
+        shared.add_installed(&entry);
+        assert!(shared.versions.is_empty());
+        assert_eq!(shared.hashes, HashSet::from([entry.id, files[1].hash]));
+        entry.files = None;
+        shared.add_installed(&entry);
+        assert_eq!(shared.versions, BTreeSet::from([entry.id]));
+        assert!(shared.hashes.contains(&files[0].hash));
+    }
 }

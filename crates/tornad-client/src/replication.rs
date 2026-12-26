@@ -1,4 +1,7 @@
-use crate::{Client, Error, Event, Manifest, ModelName, OFFICIAL_SOURCE, OFFICIAL_SOURCE_KEY};
+use crate::{
+    Client, DownloadOptions, Error, Event, Manifest, ModelName, OFFICIAL_SOURCE,
+    OFFICIAL_SOURCE_KEY,
+};
 fn reserve(used: u64, manifest: &Manifest, limit: u64) -> Result<u64, Error> {
     manifest.files.iter().try_fold(used, |sum, file| {
         sum.checked_add(file.size)
@@ -54,6 +57,7 @@ impl Client {
         let installed = self.list()?;
         let mut used = 0;
         let mut ids = std::collections::BTreeSet::new();
+        let mut incomplete = std::collections::BTreeSet::new();
         for entry in installed {
             if !approved.contains(&entry.id)
                 || !models.iter().any(|m| m.key() == entry.manifest.name.key())
@@ -63,7 +67,11 @@ impl Client {
                 ));
             }
             used = reserve(used, &entry.manifest, limit)?;
-            ids.insert(entry.id);
+            if entry.files.is_none() {
+                ids.insert(entry.id);
+            } else {
+                incomplete.insert(entry.id);
+            }
         }
         let mut total = 0;
         let mut failed = false;
@@ -75,15 +83,21 @@ impl Client {
                 if ids.contains(&hit.id) {
                     return Ok::<_, Error>(());
                 }
-                let next = reserve(used, &hit.entry.manifest, limit)?;
-                self.get(
-                    &format!("tornad:{}", hit.id),
-                    Some(OFFICIAL_SOURCE),
+                let next = if incomplete.contains(&hit.id) {
+                    used // counted whole
+                } else {
+                    reserve(used, &hit.entry.manifest, limit)?
+                };
+                // Everything, also where someone got only a few files before.
+                let options = DownloadOptions {
+                    only: Some(OFFICIAL_SOURCE),
                     from,
-                    None,
-                    &mut emit,
-                )
-                .await?;
+                    files: Some(&["*".into()]),
+                    ..DownloadOptions::default()
+                };
+                let id = format!("tornad:{}", hit.id);
+                self.download(&id, options, std::future::pending(), &mut emit)
+                    .await?;
                 ids.insert(hit.id);
                 used = next;
                 total += 1;

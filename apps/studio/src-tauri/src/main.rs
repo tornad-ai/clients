@@ -67,6 +67,7 @@ fn main() {
             commands::status,
             commands::install,
             commands::remove,
+            commands::discard,
             commands::cancel,
             commands::seeders,
             commands::sync,

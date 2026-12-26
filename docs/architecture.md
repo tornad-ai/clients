@@ -54,6 +54,21 @@ encoded labels get a BLAKE3 suffix. A conflicting path (including a case-only
 version difference) receives `--<full-content-id>`. The registry retains the id,
 manifest and exact path. Existing hash-only installations remain removable.
 
+An installation can hold a part of the files. Their paths are in `data/installed-files.json`,
+apart from the registry, because clients up to 0.3.0 refuse a registry with an unknown field.
+They ignore this file: they list such a model like any other, do not share it, and call it
+damaged. If one of them installs the whole version there again, `get --include "*"` finds the
+files and counts the model as complete. The file is written before the registry,
+so nobody reads a new partial model as a complete one, and an entry without installation counts
+for nothing. A later choice adds files: they are verified next to the folder, then moved in.
+A file that is already in their place is kept if it has the right bytes, and otherwise stops
+the download. `get` without a choice keeps the files of an installation, because it is also
+how the CLI changes the sharing choice.
+
+A partial model shares its manifest and the files it has, but it is not in the seeder
+reports. Indexers count a version, prove its largest file only, and send readers to that
+seeder for any file. Listing partial seeders needs a change of the report and of the site.
+
 The filesystem store exports with iroh-blobs `ExportMode::TryReference` into a
 stable `data/node/exports/<blob-hash>` anchor, then hard-links that inode into the
 staging tree. Thus atomic directory rename, removal and restart do not invalidate

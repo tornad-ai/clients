@@ -60,12 +60,12 @@ const hit = (name: string, task: Task | null): SearchHit =>
     source_info: {},
   }) as unknown as SearchHit;
 
+const row = (id: string, name: string) =>
+  queued(id, name, manifest(name).files, 0);
+
 describe('downloads', () => {
   it('applies file events to the active download only, then reports speed', () => {
-    let list = activate([
-      queued('a', manifest('A/a'), 0),
-      queued('b', manifest('B/b'), 0),
-    ]);
+    let list = activate([row('a', 'A/a'), row('b', 'B/b')]);
     expect(list.map((d) => d.state)).toEqual(['active', 'queued']);
     list = apply(
       list,
@@ -85,11 +85,7 @@ describe('downloads', () => {
     expect(activate(list.slice(1))[0]!.state).toBe('active');
   });
   it('stops, keeps the row with its bytes, and resumes after the others', () => {
-    let list = activate([
-      queued('a', manifest('A/a'), 0),
-      queued('b', manifest('B/b'), 0),
-      queued('c', manifest('C/c'), 0),
-    ]);
+    let list = activate([row('a', 'A/a'), row('b', 'B/b'), row('c', 'C/c')]);
     list = apply(
       list,
       { type: 'progress', name: 'a.safetensors', bytes: 150 },
@@ -113,7 +109,7 @@ describe('downloads', () => {
   });
   it('keeps the error of a download that failed on its own', () => {
     const list = ended(
-      activate([queued('a', manifest('A/a'), 0)]),
+      activate([row('a', 'A/a')]),
       'a',
       'not enough disk space',
     );
@@ -126,10 +122,7 @@ describe('downloads', () => {
       getItem: (k: string) => items.get(k) ?? null,
       setItem: (k: string, v: string) => void items.set(k, v),
     } as Storage;
-    let list = activate([
-      queued('a', manifest('A/a'), 0),
-      queued('b', manifest('B/b'), 0),
-    ]);
+    let list = activate([row('a', 'A/a'), row('b', 'B/b')]);
     list = stop(list, 'b');
     saveStopped(list, storage);
     expect(loadStopped(storage).map((d) => [d.id, d.state])).toEqual([

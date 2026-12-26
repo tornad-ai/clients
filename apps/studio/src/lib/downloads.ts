@@ -1,12 +1,13 @@
 // Download tracking. The daemon installs one model at a time in request order, and file
 // events carry no model id, so events apply to the running download, the oldest one started.
 // A stopped download keeps its row, so it can be resumed or its bytes deleted.
-import type { Event, Manifest } from '@tornad/ui';
+import type { Event, ModelFile } from '@tornad/ui';
 
 export type Download = {
   id: string;
   name: string;
   official?: boolean;
+  /** The files to get, which can be a part of the model. */
   files: { path: string; size: number }[];
   received: Record<string, number>;
   state: 'queued' | 'active' | 'stopping' | 'stopped';
@@ -17,11 +18,16 @@ export type Download = {
   sampleAt: number;
 };
 
-export function queued(id: string, manifest: Manifest, now: number): Download {
+export function queued(
+  id: string,
+  name: string,
+  files: readonly ModelFile[],
+  now: number,
+): Download {
   return {
     id,
-    name: manifest.name,
-    files: manifest.files.map((f) => ({ path: f.path, size: f.size })),
+    name,
+    files: files.map((f) => ({ path: f.path, size: f.size })),
     received: {},
     state: 'queued',
     error: null,

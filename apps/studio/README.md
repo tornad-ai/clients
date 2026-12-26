@@ -60,7 +60,11 @@ never trusts a source or starts a model transfer on its own.
   in the sidebar to see its own releases, including names shadowed in Discover.
   Type words, a license, format, or a full `tornad:<id>` to filter locally.
   Click a column heading to sort. Seeder counts require a reporting source.
-- **Get** installs the exact content ID. **Transfers** lists unfinished
+- A model page lists its files with a box each. Everything is selected at first.
+  Clear the ones you do not need, or come back later to add them. The selected
+  files are what **Transfers** resumes. Installed files stay until you remove the
+  model. Catalogs list and count only complete models as shared.
+- **Get** installs the exact content ID, with all its files from the list. **Transfers** lists unfinished
   downloads and supports stopping, resuming and discarding partial files.
   A shortcut in the sidebar tracks the current download across views. The
   progress bars use transferred bytes and respect reduced motion.

@@ -89,6 +89,15 @@ pub(crate) fn sources(sources: &[SourceView]) -> String {
         })
         .collect()
 }
+/// How much of a model is installed, unless all of it is.
+pub(crate) fn part(entry: &Installed) -> Option<String> {
+    let files = entry.files.as_ref()?;
+    Some(format!(
+        "{} of {} files",
+        files.len(),
+        entry.manifest.files.len()
+    ))
+}
 pub(crate) fn installed(entries: &[Installed]) -> String {
     if entries.is_empty() {
         return "No models installed.\n".into();
@@ -97,9 +106,10 @@ pub(crate) fn installed(entries: &[Installed]) -> String {
         .iter()
         .map(|e| {
             format!(
-                "{}@{}  {}  {}  {}\n",
+                "{}@{}  {}{}  {}  {}\n",
                 e.manifest.name,
                 safe(&e.manifest.version),
+                part(e).map(|part| part + "  ").unwrap_or_default(),
                 if e.shared == Some(true) {
                     "sharing enabled"
                 } else {
@@ -117,6 +127,35 @@ mod tests {
     fn empty_views_are_actionable() {
         insta::assert_snapshot!(super::search(&[]), @"No models found. Add a source and run tornad sync.");
         insta::assert_snapshot!(super::installed(&[]), @"No models installed.");
+    }
+    #[test]
+    fn a_part_of_a_model_says_so() {
+        let file = |path: &str| tornad_client::ModelFile {
+            path: path.into(),
+            size: 1,
+            hash: tornad_client::ContentId::of(path.as_bytes()),
+        };
+        let manifest = tornad_client::Manifest {
+            v: 1,
+            name: "Demo/Model".parse().unwrap(),
+            version: "1".into(),
+            license: "MIT".into(),
+            description: String::new(),
+            files: vec![file("a.gguf"), file("b.gguf")],
+            upstream: None,
+        };
+        let mut entry = tornad_client::Installed {
+            id: tornad_client::ContentId::of(b"id"),
+            manifest,
+            path: "/models/demo".into(),
+            managed: true,
+            shared: Some(true),
+            files: Some(vec!["a.gguf".into()]),
+        };
+        let line = |entry: &tornad_client::Installed| super::installed(std::slice::from_ref(entry));
+        assert!(line(&entry).starts_with("Demo/Model@1  1 of 2 files  sharing enabled  tornad:"));
+        entry.files = None;
+        assert!(line(&entry).starts_with("Demo/Model@1  sharing enabled  tornad:"));
     }
     #[test]
     fn terminal_control_sequences_cannot_be_injected() {

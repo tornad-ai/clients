@@ -342,6 +342,7 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
         }
         Command::Get {
             model,
+            include,
             output,
             from,
             no_seed,
@@ -372,6 +373,7 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
                 only: cli.source.as_deref(),
                 from,
                 output: output.as_deref(),
+                files: (!include.is_empty()).then_some(include.as_slice()),
                 shared: if *no_seed {
                     Some(false)
                 } else if *seed || *discoverable {
@@ -384,6 +386,11 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
                 .download(model, options, shutdown_signal(), |e| progress.event(e))
                 .await?;
             drop(client);
+            if let (Some(files), false) = (render::part(&installed), cli.json) {
+                eprintln!(
+                    "{files} installed. Use get --include \"*\" for the rest. Catalogs count only complete models as shared."
+                );
+            }
             service.after_download(cli, access, &installed).await?;
             output::result(
                 &installed,

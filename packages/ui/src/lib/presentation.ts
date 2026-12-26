@@ -1,6 +1,8 @@
 import type {
   Event,
+  Installed,
   Manifest,
+  ModelFile,
   SearchHit,
   Task,
   SourceView,
@@ -38,7 +40,22 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${new Intl.NumberFormat('en', { maximumFractionDigits: index ? 1 : 0 }).format(bytes / 1000 ** index)} ${units[index]}`;
 }
 export function modelSize(manifest: Manifest): number {
-  return manifest.files.reduce((sum, file) => sum + file.size, 0);
+  return filesSize(manifest.files);
+}
+/** The files of an installation, which can be a part of the model. */
+export function installedFiles(model: Installed): ModelFile[] {
+  if (!model.files) return model.manifest.files;
+  const paths = new Set(model.files);
+  return model.manifest.files.filter((file) => paths.has(file.path));
+}
+/** Such as "2 files", or "2 of 7 files" for a part of the model. */
+export function fileCount(model: Installed): string {
+  const all = model.manifest.files.length;
+  const count = model.files ? `${model.files.length} of ${all}` : `${all}`;
+  return `${count} ${all === 1 ? 'file' : 'files'}`;
+}
+export function filesSize(files: readonly ModelFile[]): number {
+  return files.reduce((sum, file) => sum + file.size, 0);
 }
 export function modelName(name: string): { namespace: string; model: string } {
   const slash = name.indexOf('/');

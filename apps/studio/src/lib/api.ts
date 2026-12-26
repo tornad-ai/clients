@@ -58,9 +58,12 @@ export const api = {
   installed: () => invoke<Installed[]>('list_installed'),
   sources: () => invoke<StudioSource[]>('sources'),
   status: () => invoke<Status>('status'),
-  install: (model: string, official = false) =>
-    invoke<Installed>('install', { model, official }),
+  /** Get these files, by path. They add to what is installed already. */
+  install: (model: string, files: string[], official = false) =>
+    invoke<Installed>('install', { model, files, official }),
   remove: (model: string) => invoke<Removed>('remove', { model }),
+  /** Free what a stopped download left. Installed files stay. */
+  discard: (id: string) => invoke<Removed>('discard', { id }),
   cancel: (model: string) => invoke<void>('cancel', { model }),
   /** Live seeders per version id, or null when no source counts them. */
   seeders: () => invoke<Record<string, number> | null>('seeders'),

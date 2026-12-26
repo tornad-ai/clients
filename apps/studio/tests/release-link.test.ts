@@ -60,6 +60,7 @@ const model = (id: string, name: string): SearchHit => ({
 });
 const first = model('a'.repeat(64), 'team/Sketch');
 const second = model('b'.repeat(64), 'team/Paint');
+const paths = first.entry.manifest.files.map((file) => file.path);
 const link = (value: string): Link => ({ kind: 'model', value });
 const installed = {
   id: first.id,
@@ -93,9 +94,13 @@ test('a startup link previews the exact release and only downloads on confirmati
   await click(/Discussion/);
   expect(api.discussion).toHaveBeenCalledWith(first.id);
   await click(/^Download ·/);
-  expect(api.install).toHaveBeenCalledWith('tornad:' + first.id, true);
+  expect(api.install).toHaveBeenCalledWith('tornad:' + first.id, paths, true);
   await click(/^Resume team/);
-  expect(api.install).toHaveBeenLastCalledWith('tornad:' + first.id, true);
+  expect(api.install).toHaveBeenLastCalledWith(
+    'tornad:' + first.id,
+    paths,
+    true,
+  );
 });
 test('a running app ignores duplicate events, late startup links and late lookups', async () => {
   const startup = pending<Link>();
@@ -168,5 +173,5 @@ test('a stopped official transfer stays scoped after a restart', async () => {
   vi.mocked(api.install).mockResolvedValue(installed);
   render(App);
   await click(/Resume team/);
-  expect(api.install).toHaveBeenCalledWith('tornad:' + first.id, true);
+  expect(api.install).toHaveBeenCalledWith('tornad:' + first.id, paths, true);
 });

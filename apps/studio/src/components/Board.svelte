@@ -1,5 +1,10 @@
 <script lang="ts">
-  import { Spotlight, modelName, type SearchHit } from '@tornad/ui';
+  import {
+    Spotlight,
+    modelName,
+    type Installed,
+    type SearchHit,
+  } from '@tornad/ui';
   import {
     browse,
     defaultOrder,
@@ -31,7 +36,7 @@
     scoped: boolean;
     query: string;
     category: Category;
-    installed: Set<string>;
+    installed: Map<string, Installed>;
     downloads: Download[];
     seeders: Record<string, number> | null;
     onopen: (model: SearchHit) => void;
@@ -140,7 +145,7 @@
             <ModelLine
               model={row.model}
               bytes={row.bytes}
-              installed={installed.has(row.model.id)}
+              installed={installed.get(row.model.id)}
               download={transfers.get(row.model.id)}
               seeders={seeders === null ? null : (seeders[row.model.id] ?? 0)}
               {onopen}

@@ -67,11 +67,16 @@ pub async fn status(daemon: State<'_, Daemon>) -> Answer<Status> {
 pub async fn install(
     daemon: State<'_, Daemon>,
     model: String,
-    official: Option<bool>,
+    files: Vec<String>,
+    official: bool,
 ) -> Answer<Installed> {
     daemon
-        .ask(|r| Request::Install(model, official.unwrap_or(false), r))
+        .ask(|r| Request::Install(model, official, files, r))
         .await
+}
+#[tauri::command]
+pub async fn discard(daemon: State<'_, Daemon>, id: tornad_client::ContentId) -> Answer<Removed> {
+    daemon.ask(|r| Request::Discard(id, r)).await
 }
 #[tauri::command]
 pub async fn remove(daemon: State<'_, Daemon>, model: String) -> Answer<Removed> {

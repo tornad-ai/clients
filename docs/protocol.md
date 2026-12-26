@@ -109,8 +109,8 @@ first mirror. While `seed` runs, every 5 minutes, a node posts
 `{"payload": "<JSON>", "signature": "<hex>"}`. The payload is
 `{"v":1,"node":"<endpoint id>","versions":[ids],"ts":<ms>,"proofs":[...]}`, and the
 signature is the node key's Ed25519 signature over the exact payload bytes, so nobody can
-report for another node. `versions` lists only the versions of that indexer's catalog the
-node serves. The answer carries up to 8 challenges
+report for another node. `versions` lists only the versions of that indexer's catalog of
+which the node serves every file. The answer carries up to 8 challenges
 `{"id","version","hash","size","block"}`. The next report proves each one with
 `{"challenge":"<id>","bytes":"<hex>"}`: block `block` (16 KiB) of file `hash`, encoded as
 iroh exports it (the 8-byte little-endian size, then the BLAKE3 tree nodes and the leaf in

@@ -47,6 +47,10 @@ pub(crate) enum Command {
     /// Download, verify and share a model in the background. Retry to resume.
     Get {
         model: String,
+        /// Get only the files that match, such as "*Q4*". Repeat it for more. Files that are
+        /// already installed stay. "*" gets the rest of a model.
+        #[arg(long, value_name = "PATTERN")]
+        include: Vec<String>,
         /// Keep this content ID out of the shared set, including on future downloads.
         #[arg(long, conflicts_with_all = ["seed", "discoverable"])]
         no_seed: bool,

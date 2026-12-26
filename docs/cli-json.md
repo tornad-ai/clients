@@ -32,6 +32,9 @@ Other event types: `synced` (`source`, `seq`), `published` (`name`, `id`, `url`,
 `serving` (`id`, JSON-encoded `address` string), and `warning` (`message`). Foreground seed is a stream ending on SIGINT/SIGTERM; it has no final
 result object. Use its serving address with `get --from` for direct connections.
 
+Installed objects include `files` only when a part of the model is installed: the paths
+that are, in manifest order. `manifest` always describes the whole model.
+
 Installed objects include an optional `shared` boolean. Missing means a legacy
 record excluded from automatic sharing. This field records eligibility, even
 while paused. `get` starts sharing after installation by default. A worker

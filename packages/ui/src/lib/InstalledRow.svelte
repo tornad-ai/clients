@@ -1,6 +1,11 @@
 <script lang="ts">
   import type { Installed } from '../generated';
-  import { formatBytes, modelName, modelSize } from './presentation';
+  import {
+    filesSize,
+    formatBytes,
+    installedFiles,
+    modelName,
+  } from './presentation';
   import Switch from './Switch.svelte';
   let {
     model,
@@ -21,7 +26,7 @@
     <h3><span>{name.namespace}</span>{name.model}</h3>
     <code>{model.path}</code>
   </div>
-  <span class="size">{formatBytes(modelSize(model.manifest))}</span>
+  <span class="size">{formatBytes(filesSize(installedFiles(model)))}</span>
   <span class="status">{status}</span>
   <Switch
     label={`Share ${model.manifest.name}`}

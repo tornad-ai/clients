@@ -420,5 +420,7 @@ describe('InstalledRow', () => {
     expect(control).toHaveAttribute('aria-checked', 'false');
     await view.rerender({ shared: true });
     expect(control).toHaveAttribute('aria-checked', 'true');
+    await view.rerender({ model: { ...installed, files: [] } });
+    expect(screen.getByText('0 B')).toBeVisible();
   });
 });

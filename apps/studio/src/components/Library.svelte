@@ -1,5 +1,11 @@
 <script lang="ts">
-  import { formatBytes, modelSize, type Installed } from '@tornad/ui';
+  import {
+    fileCount,
+    filesSize,
+    formatBytes,
+    installedFiles,
+    type Installed,
+  } from '@tornad/ui';
   import { PublisherGlyph as Glyph } from '@tornad/ui';
   import Icon from './Icon.svelte';
   let {
@@ -20,9 +26,8 @@
     onfolder: (id: string) => void;
     ondiscover: () => void;
   } = $props();
-  const total = $derived(
-    installed.reduce((n, m) => n + modelSize(m.manifest), 0),
-  );
+  const size = (model: Installed) => filesSize(installedFiles(model));
+  const total = $derived(installed.reduce((n, m) => n + size(m), 0));
   let confirming = $state('');
   let saving = $state(false);
   async function toggle(model: Installed) {
@@ -67,9 +72,7 @@
               ><Glyph name={model.manifest.name} size={34} />
               <span class="name"
                 ><strong>{model.manifest.name}</strong><small title={model.path}
-                  >Version {model.manifest.version} · {model.manifest.files
-                    .length}
-                  {model.manifest.files.length === 1 ? 'file' : 'files'}</small
+                  >{fileCount(model)} · Version {model.manifest.version}</small
                 ></span
               ></button
             >
@@ -85,13 +88,15 @@
                 >Cancel</button
               >
             {:else}
-              <span class="size">{formatBytes(modelSize(model.manifest))}</span>
+              <span class="size">{formatBytes(size(model))}</span>
               <button
                 class="share"
                 role="switch"
                 aria-label={'Share ' + model.manifest.name}
                 aria-checked={model.shared === true}
-                title="Share this version when background sharing is on"
+                title={model.files
+                  ? 'Share these files with people who connect to you directly. Catalogs list only complete models.'
+                  : 'Share this version when background sharing is on'}
                 disabled={saving}
                 onclick={() => toggle(model)}
               >
