@@ -268,8 +268,11 @@ impl Node {
     /// Unlike import_file, subsequent in-place changes affect the cache. Callers must
     /// treat the source as immutable; removing or renaming it is safe.
     pub async fn retain_file(&self, path: &Path, expected: ContentId) -> Result<(), Error> {
+        self.link_file(path, expected).await?;
         // Someone shares this file now, so it is no longer what a download left.
-        claim(&self.unclaimed, expected)?;
+        claim(&self.unclaimed, expected)
+    }
+    async fn link_file(&self, path: &Path, expected: ContentId) -> Result<(), Error> {
         let anchor = self.exports.join(expected.to_string());
         std::fs::create_dir_all(&self.exports)?;
         // An older link can lead to another file, which someone changed since. The store must
@@ -784,6 +787,24 @@ mod tests {
         node.retain_file(&first, id).await.unwrap();
         std::fs::write(&first, &changed).unwrap();
         assert!(node.read(id, 1 << 20).await.unwrap() == original);
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_file_that_is_shared_or_installed_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("node");
+        let node = Node::open(&root, true).await.unwrap();
+        let bytes = vec![1; 64 * 1024];
+        let id = node.import_bytes(&bytes).await.unwrap();
+        let [exported, wrong] = ["exported", "wrong"].map(|name| home.path().join(name));
+        node.export(id, &exported).await.unwrap();
+        assert!(!Node::keeps(&root, id));
+        // Sharing that fails does not count.
+        assert!(node.retain_file(&wrong, id).await.is_err());
+        assert!(!Node::keeps(&root, id));
+        node.retain_file(&exported, id).await.unwrap();
+        assert!(Node::keeps(&root, id));
         node.shutdown().await.unwrap();
     }
 

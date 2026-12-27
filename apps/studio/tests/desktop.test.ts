@@ -297,7 +297,8 @@ test('a download cannot start while its model is being removed', async () => {
   expect(await screen.findByText(/is being removed/)).toBeTruthy();
   expect(api.install).not.toHaveBeenCalled();
 
-  vi.mocked(api.installed).mockResolvedValue([]);
+  // The library is still being read, and the page knows already.
+  vi.mocked(api.installed).mockReturnValue(new Promise(() => {}));
   removed({ models: [], freed: 4e9 });
   await click(/^Download ·|^Download \d/);
   expect(api.install).toHaveBeenCalledOnce();

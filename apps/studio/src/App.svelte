@@ -285,6 +285,8 @@
       const removed = await api.remove(`tornad:${id}`);
       // That also freed what the addition had received.
       downloads = activate(downloads.filter((d) => d.id !== id));
+      // The page must not offer to add files to it until the library is read again.
+      installed = installed.filter((m) => m.id !== id);
       say(`Removed ${name} · ${formatBytes(removed.freed)} freed`);
     } catch (e) {
       fail(e);
