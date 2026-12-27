@@ -1,11 +1,17 @@
 <script lang="ts">
   import {
+    fileCount,
+    filesSize,
     formatBytes,
+    installedFiles,
     modelName,
     modelSize,
     taskLabel,
+    type Installed,
+    type ModelFile,
     type SearchHit,
   } from '@tornad/ui';
+  import { SvelteSet } from 'svelte/reactivity';
   import { PublisherGlyph as Glyph } from '@tornad/ui';
   import Icon from './Icon.svelte';
   import Seeders from './Seeders.svelte';
@@ -25,11 +31,12 @@
     ondiscard,
   }: {
     model: SearchHit;
-    installed: boolean;
+    /** Can hold a part of the files. */
+    installed: Installed | undefined;
     download: Download | undefined;
     /** Live seeders, or null when no indexer counts them. */
     seeders: number | null;
-    oninstall: (model: SearchHit) => void;
+    oninstall: (model: SearchHit, files: ModelFile[]) => void;
     onfolder: (id: string) => void;
     onremove: (model: SearchHit) => void;
     onstop: (download: Download) => void;
@@ -46,9 +53,45 @@
       manifest.description.startsWith(`Mirror of ${manifest.name} from `),
   );
   let fileLimit = $state(100);
+  const present = $derived(
+    new Set(installed ? installedFiles(installed).map((f) => f.path) : []),
+  );
+  const missing = $derived(manifest.files.filter((f) => !present.has(f.path)));
+  // A new model starts with every file, an installed one with nothing to add.
+  const skipped = new SvelteSet<string>();
+  const added = new SvelteSet<string>();
+  const chosen = $derived(
+    missing.filter((f) =>
+      installed ? added.has(f.path) : !skipped.has(f.path),
+    ),
+  );
+  const selected = $derived(
+    new Set((download?.files ?? chosen).map((f) => f.path)),
+  );
+  const choosing = $derived(manifest.files.length > 1 && missing.length > 0);
+  function choose(files: ModelFile[], on: boolean) {
+    for (const { path } of files) {
+      if (on) {
+        added.add(path);
+        skipped.delete(path);
+      } else {
+        added.delete(path);
+        skipped.add(path);
+      }
+    }
+  }
+  const files = (count: number) => (count === 1 ? '1 file' : `${count} files`);
   const facts = $derived([
-    ['Size', formatBytes(modelSize(model.entry.manifest))],
-    ['Files', String(model.entry.manifest.files.length)],
+    [
+      'Size',
+      installed?.files
+        ? `${formatBytes(filesSize(installedFiles(installed)))} of ${formatBytes(modelSize(manifest))}`
+        : formatBytes(modelSize(manifest)),
+    ],
+    [
+      'Files',
+      installed?.files ? fileCount(installed) : String(manifest.files.length),
+    ],
     ['License', model.entry.manifest.license],
     ['Formats', meta?.formats.join(', ') || 'Unknown'],
     ['Source', model.source],
@@ -101,10 +144,15 @@
         >
       {/if}
     {:else if !download}
-      <button class="control primary" onclick={() => oninstall(model)}
-        ><Icon name="download" size="15" /> Download · {formatBytes(
-          modelSize(manifest),
-        )}</button
+      <button
+        class="control primary"
+        disabled={!chosen.length}
+        onclick={() => oninstall(model, chosen)}
+        ><Icon name="download" size="15" />
+        {#if !chosen.length}Select a file{:else}Download{chosen.length <
+          manifest.files.length
+            ? ' ' + files(chosen.length)
+            : ''} · {formatBytes(filesSize(chosen))}{/if}</button
       >
     {/if}
   </header>
@@ -121,10 +169,53 @@
     {/each}
   </dl>
   <section class="panel">
-    <h2 class="panel-title">Files<small>{manifest.files.length}</small></h2>
+    <div class="panel-title">
+      {#if choosing}
+        <input
+          type="checkbox"
+          aria-label={installed
+            ? 'Select all missing files'
+            : 'Select all files'}
+          disabled={!!download}
+          checked={chosen.length === missing.length}
+          indeterminate={chosen.length > 0 && chosen.length < missing.length}
+          onchange={(e) => choose(missing, e.currentTarget.checked)}
+        />
+      {/if}
+      <h2>Files</h2>
+      <small
+        >{choosing && !download
+          ? `${chosen.length} of ${missing.length} selected`
+          : manifest.files.length}</small
+      >
+      {#if installed && chosen.length && !download}
+        <button class="control primary" onclick={() => oninstall(model, chosen)}
+          ><Icon name="download" size="15" /> Add {files(chosen.length)} · {formatBytes(
+            filesSize(chosen),
+          )}</button
+        >
+      {/if}
+    </div>
     <ul>
       {#each manifest.files.slice(0, fileLimit) as file (file.path)}
-        <li><code>{file.path}</code><span>{formatBytes(file.size)}</span></li>
+        {@const here = present.has(file.path)}
+        <li>
+          {#if choosing}
+            <label
+              ><input
+                type="checkbox"
+                disabled={here || !!download}
+                checked={here || selected.has(file.path)}
+                onchange={(e) => choose([file], e.currentTarget.checked)}
+              /><code>{file.path}</code></label
+            >
+          {:else}<code>{file.path}</code>{/if}
+          <span
+            >{installed?.files && here ? 'Installed · ' : ''}{formatBytes(
+              file.size,
+            )}</span
+          >
+        </li>
       {/each}
     </ul>
     {#if manifest.files.length > fileLimit}<button
@@ -210,6 +301,29 @@
   dd {
     margin: 2px 0 0;
     font-weight: 540;
+  }
+  .panel-title h2 {
+    font: inherit;
+  }
+  input {
+    flex: none;
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    accent-color: var(--accent);
+  }
+  label {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    min-width: 0;
+    /* The whole row, not only the box. */
+    margin: -9px 0 -9px -14px;
+    padding: 9px 0 9px 14px;
+  }
+  label:has(input:enabled) {
+    cursor: pointer;
   }
   li {
     padding: 9px 14px;

@@ -25,4 +25,8 @@ managed: boolean,
 /**
  * Eligible for seeding. An absent value is a legacy installation.
  */
-shared?: boolean, };
+shared?: boolean, 
+/**
+ * Paths of the installed files, in manifest order. Absent when all of them are.
+ */
+files?: Array<string>, };

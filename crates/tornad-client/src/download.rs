@@ -1,4 +1,4 @@
-use crate::{Client, ContentId, Error, Event, Manifest, ModelFile, ModelRef};
+use crate::{Client, ContentId, Error, Event, Manifest, ModelFile, ModelRef, selection};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -26,6 +26,23 @@ pub struct Installed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub shared: Option<bool>,
+    /// Paths of the installed files, in manifest order. Absent when all of them are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub files: Option<Vec<String>>,
+}
+
+impl Installed {
+    /// The files that are installed, which can be a part of the manifest.
+    pub fn present(&self) -> impl Iterator<Item = &ModelFile> {
+        let paths = self.files.as_ref();
+        let paths: Option<HashSet<_>> = paths.map(|paths| paths.iter().collect());
+        self.manifest.files.iter().filter(move |file| {
+            paths
+                .as_ref()
+                .is_none_or(|paths| paths.contains(&file.path))
+        })
+    }
 }
 
 /// Settings for one verified installation.
@@ -37,6 +54,9 @@ pub struct DownloadOptions<'a> {
     pub from: &'a [String],
     /// Optional user-owned destination.
     pub output: Option<&'a Path>,
+    /// Paths to get, or patterns with `*` and `?`. They add to an installation. Without any,
+    /// an installation keeps the files it has, and a new one gets them all.
+    pub files: Option<&'a [String]>,
     /// Override this content ID's sharing preference. New downloads default to shared.
     pub shared: Option<bool>,
 }
@@ -71,7 +91,7 @@ impl crate::Paths {
     pub fn installed(&self) -> Result<Vec<Installed>, Error> {
         match std::fs::read(self.registry_path()) {
             Ok(bytes) => {
-                let entries: Vec<Installed> = serde_json::from_slice(&bytes)?;
+                let mut entries: Vec<Installed> = serde_json::from_slice(&bytes)?;
                 for e in &entries {
                     if e.manifest.id()? != e.id {
                         return Err(Error::Invalid(
@@ -79,6 +99,7 @@ impl crate::Paths {
                         ));
                     }
                 }
+                self.read_selections(&mut entries)?;
                 Ok(entries)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -106,13 +127,23 @@ impl Client {
     }
 
     fn save_installed(&self, entries: &[Installed]) -> Result<(), Error> {
+        // First, so that nobody ever reads a new incomplete model as a complete one.
+        self.paths.write_selections(entries)?;
+        let entries: Vec<_> = entries
+            .iter()
+            .cloned()
+            .map(|entry| Installed {
+                files: None,
+                ..entry
+            })
+            .collect();
         atomic_write(
             &self.paths.registry_path(),
-            &serde_json::to_vec_pretty(entries)?,
+            &serde_json::to_vec_pretty(&entries)?,
         )?;
         Ok(())
     }
-    /// Download, verify and atomically export a model. Existing directories are never overwritten.
+    /// Download, verify and atomically export a model. Existing files are never overwritten.
     pub async fn get(
         &self,
         reference: &str,
@@ -140,6 +171,7 @@ impl Client {
                 only,
                 from,
                 output,
+                files: None,
                 shared: None,
             },
             until,
@@ -148,7 +180,8 @@ impl Client {
         .await
     }
 
-    /// Download or recheck an installation and commit its sharing choice in the same registry write.
+    /// Download, complete or recheck an installation and commit its sharing choice in the same
+    /// registry write.
     pub async fn download(
         &self,
         reference: &str,
@@ -160,11 +193,12 @@ impl Client {
             only,
             from,
             output,
+            files,
             shared,
         } = options;
         let selector: ModelRef = reference.parse()?;
         let resolved = self.info(reference, only).map(|detail| detail.0);
-        let (id, source, known, mut providers) = match resolved {
+        let (id, source, mut known, mut providers) = match resolved {
             Ok(hit) => (
                 hit.id,
                 Some(hit.source),
@@ -186,19 +220,23 @@ impl Client {
         let shared = choose_sharing(&installed, id, shared);
         let destination = output.map(std::path::absolute).transpose()?;
         tokio::pin!(until);
-        if let Some(index) = installed
+        let current = installed
             .iter()
-            .position(|e| e.id == id && destination.as_ref().is_none_or(|path| path == &e.path))
-        {
+            .position(|e| e.id == id && destination.as_ref().is_none_or(|path| path == &e.path));
+        if let Some(index) = current {
             let entry = &installed[index];
+            let missing = missing_files(&entry.manifest, files, Some(entry))?;
             tokio::select! {
                 checked = self.check_installed(entry, &installed) => checked?,
                 () = &mut until => return Err(Error::Cancelled),
             }
-            if set_sharing(&mut installed, id, shared) {
-                self.save_installed(&installed)?;
+            if missing.is_empty() {
+                if set_sharing(&mut installed, id, shared) {
+                    self.save_installed(&installed)?;
+                }
+                return Ok(installed[index].clone());
             }
-            return Ok(installed[index].clone());
+            known = Some(entry.manifest.clone());
         }
         let mut node = Node::restricted(&self.paths.node(), self.local_only).await?;
         let prepare = async {
@@ -245,14 +283,15 @@ impl Client {
                     m
                 }
             };
-            let edited = self.edited(&manifest, None).await;
-            Ok::<_, Error>((manifest, edited))
+            let missing = missing_files(&manifest, files, current.map(|index| &installed[index]))?;
+            let edited = self.edited(&missing, None).await;
+            Ok::<_, Error>((manifest, missing, edited))
         };
         let prepared = tokio::select! {
             prepared = prepare => prepared,
             () = &mut until => Err(Error::Cancelled),
         };
-        let (manifest, edited) = match prepared {
+        let (manifest, missing, edited) = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
                 let _ = node.shutdown().await;
@@ -270,24 +309,38 @@ impl Client {
             node = Node::restricted(&self.paths.node(), self.local_only).await?;
         }
         let work = async {
-            self.check_space(&node, &manifest).await?;
-            let destination = self.destination(&manifest, id, output, &installed)?;
-            if destination.try_exists()? {
+            let mut there = HashSet::new();
+            let destination = match current {
+                Some(index) => {
+                    let folder = installed[index].path.clone();
+                    there = self.already_there(&folder, &missing).await?;
+                    folder
+                }
+                None => self.destination(&manifest, id, output, &installed)?,
+            };
+            if current.is_none() && destination.try_exists()? {
                 return Err(Error::Invalid(format!(
                     "destination {} already exists; select a new directory",
                     destination.display()
                 )));
             }
+            let mut missing = missing;
+            missing.retain(|file| !there.contains(&file.path));
+            self.check_space(&node, &manifest, &missing).await?;
             let parent = destination
                 .parent()
                 .ok_or_else(|| Error::Invalid("output needs a parent directory".into()))?;
             // Download into the store first, so a stopped or failed get leaves no directory.
-            super::transfer::download_files(&node, &manifest.files, &providers, &mut emit).await?;
+            super::transfer::download_files(&node, &missing, &providers, &mut emit).await?;
             std::fs::create_dir_all(parent)?;
-            let staging = tempfile::Builder::new()
-                .prefix(".tornad-")
-                .tempdir_in(parent)?;
-            for file in &manifest.files {
+            let mut staging = tempfile::Builder::new();
+            staging.prefix(".tornad-");
+            // A move needs one volume, and an installed folder can be a link to another one.
+            let staging = staging.tempdir_in(match current {
+                Some(_) => &destination,
+                None => parent,
+            })?;
+            for file in &missing {
                 let path = staging.path().join(&file.path);
                 node.export(file.hash, &path).await?;
                 // Bao already authenticated bytes in the store; only the declared size needs checking.
@@ -299,24 +352,55 @@ impl Client {
                     .open(&path)?
                     .sync_all()?;
             }
-            if destination.try_exists()? {
-                return Err(Error::Invalid(
-                    "destination was created during the download; choose another output".into(),
-                ));
-            }
-            // Files become visible only after the entire model is verified.
-            std::fs::rename(staging.path(), &destination)?;
+            // Files become visible only after all of them are verified. Nothing waits from here
+            // on, so a stop leaves the folder and the registry as they were, or both changed.
+            let managed = if let Some(index) = current {
+                let targets = missing.iter().map(|file| destination.join(&file.path));
+                for target in targets.clone() {
+                    if occupied(&destination, &target)? {
+                        return Err(Error::Invalid(format!(
+                            "{} was created during the download; move it away, then get the model again",
+                            target.display()
+                        )));
+                    }
+                }
+                for (file, target) in missing.iter().zip(targets) {
+                    if let Some(folder) = target.parent() {
+                        std::fs::create_dir_all(folder)?;
+                    }
+                    std::fs::rename(staging.path().join(&file.path), target)?;
+                }
+                there.extend(installed[index].present().map(|file| file.path.clone()));
+                installed[index].managed
+            } else {
+                if destination.try_exists()? {
+                    return Err(Error::Invalid(
+                        "destination was created during the download; choose another output".into(),
+                    ));
+                }
+                std::fs::rename(staging.path(), &destination)?;
+                output.is_none()
+            };
+            there.extend(missing.into_iter().map(|file| file.path));
             let entry = Installed {
                 id,
+                files: selection::record(&manifest, &there),
                 manifest,
                 path: destination,
-                managed: output.is_none(),
+                managed,
                 shared: Some(shared),
             };
             set_sharing(&mut installed, id, shared);
-            installed.retain(|e| e.id != id || e.path != entry.path);
-            installed.push(entry.clone());
+            if let Some(index) = current {
+                // In its place: a version can be in several folders, and the first one counts.
+                installed[index] = entry.clone();
+            } else {
+                installed.retain(|e| e.id != id || e.path != entry.path);
+                installed.push(entry.clone());
+            }
             self.save_installed(&installed)?;
+            // The model is installed. A mark that stays only lets `remove` free the file.
+            let _ = Node::claim(&self.paths.node(), entry.present().map(|file| file.hash));
             Ok::<_, Error>(entry)
         };
         // Dropping the work mid-transfer is safe: verified bytes are tagged and the staging
@@ -332,9 +416,14 @@ impl Client {
     }
     /// Refuse a download that would fill the disk. Files already complete in the store cost
     /// nothing more: the export links them instead of copying.
-    async fn check_space(&self, node: &Node, manifest: &Manifest) -> Result<(), Error> {
+    async fn check_space(
+        &self,
+        node: &Node,
+        manifest: &Manifest,
+        files: &[ModelFile],
+    ) -> Result<(), Error> {
         let mut needed = 0;
-        for file in &manifest.files {
+        for file in files {
             if !node.has(file.hash).await? {
                 needed += file.size;
             }
@@ -413,23 +502,8 @@ impl Client {
                 }
             }
         };
+        let doomed = self.unused(id, &manifest, &matched, &keep, &published);
         let node = self.paths.node();
-        let mut doomed: Vec<ContentId> = std::iter::once(id)
-            .chain(manifest.files.iter().map(|f| f.hash))
-            .filter(|hash| {
-                !published.contains(hash)
-                    && !keep
-                        .iter()
-                        .any(|e| e.id == *hash || e.manifest.files.iter().any(|f| f.hash == *hash))
-            })
-            .collect();
-        if matched.is_empty() {
-            // Not installed: only bytes a download left. An export anchor means the file is
-            // shared from a local folder (push, mirror), which remove must not touch.
-            doomed.retain(|hash| !node.join("exports").join(hash.to_string()).exists());
-        }
-        doomed.sort();
-        doomed.dedup();
         let before = fs4::available_space(&node).unwrap_or(0);
         for entry in &matched {
             if entry.managed {
@@ -462,8 +536,105 @@ impl Client {
             freed: after.saturating_sub(before),
         })
     }
+    /// Free what a stopped download of this version left. Its installed files stay.
+    pub async fn discard(&self, id: ContentId) -> Result<Removed, Error> {
+        let installed = self.list()?;
+        let published = self.published(&installed)?;
+        let manifest = match installed.iter().find(|entry| entry.id == id) {
+            Some(entry) => entry.manifest.clone(),
+            None => match self.info(&id.share_id(), None) {
+                Ok(detail) => detail.0.entry.manifest,
+                Err(Error::Domain(tornad_core::Error::NotFound)) => {
+                    self.stored_manifest(id).await?
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        let node = self.paths.node();
+        let before = fs4::available_space(&node).unwrap_or(0);
+        if node.join("blobs").exists() {
+            let doomed = self.unused(id, &manifest, &[], &installed, &published);
+            Node::purge(&node, &doomed).await?;
+        }
+        let after = fs4::available_space(&node).unwrap_or(0);
+        Ok(Removed {
+            models: Vec::new(),
+            freed: after.saturating_sub(before),
+        })
+    }
+    /// The stored parts of a version that nothing needs once `gone` is removed and `keep` stays.
+    fn unused(
+        &self,
+        id: ContentId,
+        manifest: &Manifest,
+        gone: &[Installed],
+        keep: &[Installed],
+        published: &HashSet<ContentId>,
+    ) -> Vec<ContentId> {
+        let hashes = |entries: &[Installed]| {
+            let mut hashes: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
+            for entry in entries {
+                hashes.extend(entry.present().map(|file| file.hash));
+            }
+            hashes
+        };
+        let (gone, needed) = (hashes(gone), hashes(keep));
+        let node = self.paths.node();
+        let mut doomed: Vec<_> = std::iter::once(id)
+            .chain(manifest.files.iter().map(|f| f.hash))
+            .filter(|hash| !published.contains(hash) && !needed.contains(hash))
+            // Not installed: only bytes a download left. The store can also keep a file for a
+            // local folder that is shared (push, mirror), which nobody asked to touch.
+            .filter(|hash| gone.contains(hash) || !Node::keeps(&node, *hash))
+            .collect();
+        doomed.sort();
+        doomed.dedup();
+        doomed
+    }
+}
+/// The files to get for these patterns. Without any, a new installation gets them all, and one
+/// that exists stays as it is.
+fn missing_files(
+    manifest: &Manifest,
+    patterns: Option<&[String]>,
+    current: Option<&Installed>,
+) -> Result<Vec<ModelFile>, Error> {
+    let mut files = match (patterns, current) {
+        (Some(patterns), _) => selection::choose(manifest, patterns)?,
+        (None, None) => manifest.files.clone(),
+        (None, Some(_)) => Vec::new(),
+    };
+    if let Some(entry) = current {
+        let present: HashSet<_> = entry.present().map(|file| &file.path).collect();
+        files.retain(|file| !present.contains(&file.path));
+    }
+    Ok(files)
 }
 impl Client {
+    /// The files that this folder has already, though no installation counts them: a crash came
+    /// before the registry, or someone put them there. Others in their place are not replaced.
+    async fn already_there(
+        &self,
+        folder: &Path,
+        files: &[ModelFile],
+    ) -> Result<HashSet<String>, Error> {
+        let mut there = HashSet::new();
+        for file in files {
+            let path = folder.join(&file.path);
+            if !occupied(folder, &path)? {
+                continue;
+            }
+            let same = verify_directory(folder, std::iter::once(file), &self.proven).await;
+            same.map_err(|_| {
+                Error::Invalid(format!(
+                    "{} is another file; move it away, then get the model again",
+                    path.display()
+                ))
+            })?;
+            there.insert(file.path.clone());
+        }
+        Ok(there)
+    }
     async fn stored_manifest(&self, id: ContentId) -> Result<Manifest, Error> {
         if !self.paths.node().join("blobs").exists() {
             return Err(not_installed());
@@ -540,8 +711,32 @@ fn repair(entry: &Installed, installed: &[Installed], e: &Error) -> String {
         "{name} is {problem}. {fix}, then restart sharing. If someone else shares it, you can also remove it and download it again{place}"
     )
 }
-async fn verify_directory(path: &Path, manifest: &Manifest, proven: &Proven) -> Result<(), Error> {
-    for file in &manifest.files {
+/// Whether something is in the place of this file of a model. A link on the way there would
+/// lead a download out of the folder, and sharing refuses it afterwards.
+fn occupied(folder: &Path, target: &Path) -> Result<bool, Error> {
+    let mut above: Vec<_> = target.ancestors().skip(1).collect();
+    above.retain(|path| *path != folder && path.starts_with(folder));
+    for path in above.into_iter().rev().chain([target]) {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Ok(found) if path != target && !found.is_dir() => {
+                return Err(Error::Invalid(format!(
+                    "{} is not a folder; move it away, then get the model again",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(true)
+}
+async fn verify_directory(
+    path: &Path,
+    files: impl Iterator<Item = &ModelFile>,
+    proven: &Proven,
+) -> Result<(), Error> {
+    for file in files {
         let mut cursor = path.to_path_buf();
         for part in file.path.split('/') {
             cursor.push(part);
@@ -568,20 +763,20 @@ impl Client {
         entry: &Installed,
         installed: &[Installed],
     ) -> Result<(), Error> {
-        let checked = verify_directory(&entry.path, &entry.manifest, &self.proven).await;
+        let checked = verify_directory(&entry.path, entry.present(), &self.proven).await;
         checked.map_err(|e| Error::Invalid(repair(entry, installed, &e)))
     }
-    /// The files of a model that the store has, but with other bytes now. It links to the
+    /// Those of these files that the store has, but with other bytes now. It links to the
     /// installed and published files, which people can change in place. `since` skips those
     /// with an earlier date: a publication can take minutes to read.
     pub(crate) async fn edited(
         &self,
-        manifest: &Manifest,
+        files: impl IntoIterator<Item = &ModelFile>,
         since: Option<SystemTime>,
     ) -> Vec<ModelFile> {
         let links = self.paths.node().join("exports");
         let mut edited = Vec::new();
-        for file in manifest.files.iter().filter(|f| Node::links(f.size)) {
+        for file in files.into_iter().filter(|f| Node::links(f.size)) {
             let link = links.join(file.hash.to_string());
             let date = std::fs::metadata(&link).and_then(|link| link.modified());
             if since.is_some_and(|since| date.is_ok_and(|date| date < since)) {
@@ -755,10 +950,11 @@ mod tests {
             path,
             managed: true,
             shared: Some(true),
+            files: None,
         };
         assert!(client.check_installed(&entry, &[]).await.is_err());
         assert_eq!(
-            client.edited(&entry.manifest, None).await,
+            client.edited(entry.present(), None).await,
             entry.manifest.files
         );
         // Nothing reads a proven file, so nothing sees that this proof is wrong. It holds for
@@ -766,6 +962,6 @@ mod tests {
         let state = file_state(&std::fs::File::open(&installed).unwrap()).unwrap();
         client.proven.lock().unwrap().insert((file.hash, state));
         client.check_installed(&entry, &[]).await.unwrap();
-        assert_eq!(client.edited(&entry.manifest, None).await, []);
+        assert_eq!(client.edited(entry.present(), None).await, []);
     }
 }

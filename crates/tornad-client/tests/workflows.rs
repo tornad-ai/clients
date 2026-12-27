@@ -428,6 +428,7 @@ fn local_source_alias_does_not_claim_an_unrelated_installation() {
         path: home.path().join("model"),
         managed: true,
         shared: None,
+        files: None,
     };
     std::fs::write(
         paths.data.join("installed.json"),

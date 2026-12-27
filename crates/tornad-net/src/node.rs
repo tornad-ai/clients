@@ -101,6 +101,7 @@ pub struct Node {
     pub(crate) store: FsStore,
     addresses: MemoryLookup,
     exports: PathBuf,
+    unclaimed: PathBuf,
     pub(crate) sharing: Option<crate::sharing::Sharing>,
     /// Providers that brought nothing when asked for a file, and when. The next files avoid them.
     failed: Mutex<HashMap<EndpointId, Instant>>,
@@ -210,6 +211,7 @@ impl Node {
             store,
             addresses,
             exports: std::path::absolute(root.join("exports"))?,
+            unclaimed: std::path::absolute(root.join("unclaimed"))?,
             failed: Mutex::default(),
         })
     }
@@ -266,6 +268,11 @@ impl Node {
     /// Unlike import_file, subsequent in-place changes affect the cache. Callers must
     /// treat the source as immutable; removing or renaming it is safe.
     pub async fn retain_file(&self, path: &Path, expected: ContentId) -> Result<(), Error> {
+        self.link_file(path, expected).await?;
+        // Someone shares this file now, so it is no longer what a download left.
+        claim(&self.unclaimed, expected)
+    }
+    async fn link_file(&self, path: &Path, expected: ContentId) -> Result<(), Error> {
         let anchor = self.exports.join(expected.to_string());
         std::fs::create_dir_all(&self.exports)?;
         // An older link can lead to another file, which someone changed since. The store must
@@ -516,6 +523,10 @@ impl Node {
             return copy.await.map(drop).map_err(network);
         }
         let anchor = self.exports.join(id.to_string());
+        if !anchor.try_exists()? {
+            std::fs::create_dir_all(&self.unclaimed)?;
+            std::fs::write(self.unclaimed.join(id.to_string()), [])?;
+        }
         self.export_anchor(id, &anchor).await?;
         match std::fs::hard_link(&anchor, &path) {
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
@@ -524,6 +535,17 @@ impl Node {
             linked => linked?,
         }
         Ok(())
+    }
+    /// Keep these exports: an installation has them now. Until then, an anchor is only what an
+    /// unfinished download left, and nothing else tells it from a file that is shared.
+    pub fn claim(root: &Path, ids: impl IntoIterator<Item = ContentId>) -> Result<(), Error> {
+        let unclaimed = root.join("unclaimed");
+        ids.into_iter().try_for_each(|id| claim(&unclaimed, id))
+    }
+    /// Whether the store at `root` keeps this file for someone who shares or installed it.
+    pub fn keeps(root: &Path, id: ContentId) -> bool {
+        let id = id.to_string();
+        root.join("exports").join(&id).exists() && !root.join("unclaimed").join(&id).exists()
     }
     /// Whether the store only links to a file of this size. It has its own copy of smaller ones.
     pub fn links(size: u64) -> bool {
@@ -562,7 +584,7 @@ impl Node {
         Self::collect(root, ids).await?;
         match unlink(root, ids).pop() {
             Some((link, e)) => Err(kept(&link, &e)),
-            None => Ok(()),
+            None => Self::claim(root, ids.iter().copied()),
         }
     }
     /// Stop using links to files that someone changed. The blobs are then missing, except
@@ -669,6 +691,12 @@ impl Node {
     }
 }
 
+fn claim(unclaimed: &Path, id: ContentId) -> Result<(), Error> {
+    match std::fs::remove_file(unclaimed.join(id.to_string())) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
 /// Referenced exports point at these anchors; the store never deletes external files. Returns
 /// those that stay, for example because another program uses the file on Windows.
 fn unlink(root: &Path, ids: &[ContentId]) -> Vec<(PathBuf, std::io::Error)> {
@@ -759,6 +787,24 @@ mod tests {
         node.retain_file(&first, id).await.unwrap();
         std::fs::write(&first, &changed).unwrap();
         assert!(node.read(id, 1 << 20).await.unwrap() == original);
+        node.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_file_that_is_shared_or_installed_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("node");
+        let node = Node::open(&root, true).await.unwrap();
+        let bytes = vec![1; 64 * 1024];
+        let id = node.import_bytes(&bytes).await.unwrap();
+        let [exported, wrong] = ["exported", "wrong"].map(|name| home.path().join(name));
+        node.export(id, &exported).await.unwrap();
+        assert!(!Node::keeps(&root, id));
+        // Sharing that fails does not count.
+        assert!(node.retain_file(&wrong, id).await.is_err());
+        assert!(!Node::keeps(&root, id));
+        node.retain_file(&exported, id).await.unwrap();
+        assert!(Node::keeps(&root, id));
         node.shutdown().await.unwrap();
     }
 

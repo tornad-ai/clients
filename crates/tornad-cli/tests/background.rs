@@ -76,6 +76,7 @@ fn demo_source() -> (Home, [String; 2]) {
             format!(r#"{{"name":"{model}"}}"#),
         )
         .unwrap();
+        fs::write(folder.join("notes.txt"), model).unwrap();
     }
     source.ok(&[
         "source",
@@ -137,6 +138,57 @@ fn two_downloads_are_reseeded_after_the_original_peer_stops() {
     pod.ok(&["seed", "--background"]);
     pod.ready();
     assert_eq!(pod.ok(&["list"]).as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn chosen_files_add_to_an_installation() {
+    let (source, ids) = demo_source();
+    let origin = source.ready();
+    let home = Home::new();
+    let from = origin["address"].as_str().unwrap();
+    let get = ["get", &ids[1], "--no-seed", "--from", from];
+    let include = |pattern| [&get[..], &["--include", pattern]].concat();
+    let wrong = home.run(&include("*.gguf"));
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("matches *.gguf"));
+
+    let part = home.ok(&include("*.JSON"));
+    assert_eq!(part["files"], serde_json::json!(["config.json"]));
+    let folder = Path::new(part["path"].as_str().unwrap());
+    assert!(folder.join("config.json").is_file() && !folder.join("notes.txt").exists());
+    assert_eq!(home.ok(&["list"])[0]["files"], part["files"]);
+    // Changing only the sharing choice must not download the rest.
+    assert_eq!(home.ok(&get)["files"], part["files"]);
+
+    let whole = home.ok(&include("*"));
+    assert!(whole.get("files").is_none());
+    assert_eq!(whole["path"], part["path"]);
+    assert!(folder.join("notes.txt").is_file());
+}
+
+#[test]
+fn a_part_of_a_model_says_when_the_running_worker_may_not_share_it() {
+    let (source, ids) = demo_source();
+    let origin = source.ready();
+    let home = Home::new();
+    home.ok(&["seed", "--background"]);
+    let from = origin["address"].as_str().unwrap();
+    let get = |pattern| {
+        // The answer of a worker from before it said its version.
+        let mut status = home.ready();
+        status.as_object_mut().unwrap().remove("version");
+        let file = home.0.path();
+        let file = file.join("home with spaces/data/seeder/status.json");
+        fs::write(&file, status.to_string()).unwrap();
+        let got = home.run(&["get", &ids[1], "--from", from, "--include", pattern]);
+        assert!(got.status.success());
+        [got.stdout, got.stderr]
+            .map(|text| String::from_utf8(text).unwrap())
+            .concat()
+            .contains("another version")
+    };
+    assert!(get("*.json"));
+    assert!(!get("*"));
 }
 
 /// Replacing the program leaves the old worker running, and up to 0.2.0 it knows no limit.

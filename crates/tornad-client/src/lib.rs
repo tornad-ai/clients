@@ -11,6 +11,7 @@ mod query;
 mod replication;
 mod report;
 mod seed;
+mod selection;
 mod source_publish;
 mod sync;
 mod transfer;

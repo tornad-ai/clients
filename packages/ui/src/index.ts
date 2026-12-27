@@ -18,6 +18,9 @@ export {
   taskLabel,
   formatBytes,
   modelSize,
+  installedFiles,
+  fileCount,
+  filesSize,
   modelName,
 } from './lib/presentation';
 

@@ -45,6 +45,7 @@ starting the seeder to keep native sharing only. Local-only mode never uses STUN
 | What you want | Command |
 | --- | --- |
 | Download and keep sharing | `tornad get namespace/model` |
+| Get only some files, or add them later | `tornad get namespace/model --include "*Q4*"` |
 | Exclude this version from sharing | `tornad get namespace/model --no-seed` |
 | Re-enable this version and resume | `tornad get namespace/model --seed` |
 | Check the worker | `tornad seed --status` |
@@ -58,6 +59,12 @@ CLI worker restarts sharing to apply it, and first reads the shared files again,
 second per gigabyte. Meanwhile, downloads continue from another provider. Without one
 they wait two minutes, then stop, and resume when run again. For Studio, quit it from
 its tray menu, set the limit on the same home, then open it again.
+
+`--include` takes a path or a pattern in quotes, and you can repeat it. `*` is any text and
+`?` one character; case does not count. `tornad info namespace/model` lists the files. What
+is installed stays, so `--include "*"` gets the rest. Without the option, a model that is
+partly installed stays as it is. It shares its files with peers that connect to it directly.
+Catalogs list and count only complete models.
 
 An exclusion persists for the same content ID across re-downloads and exports.
 Choose versions in Studio’s Library or inspect the choices with `tornad list`.

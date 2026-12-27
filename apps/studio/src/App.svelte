@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { SvelteSet } from 'svelte/reactivity';
   import {
     formatBytes,
     type Installed,
+    type ModelFile,
     type SearchHit,
     type SourceView,
   } from '@tornad/ui';
@@ -103,7 +105,10 @@
     compact = !compact;
     saveDensity(compact);
   }
-  let installedIds = $derived(new Set(installed.map((m) => m.id)));
+  // A version can be in several folders. A download adds to the first one.
+  let installations = $derived(
+    new Map([...installed].reverse().map((m) => [m.id, m])),
+  );
   let sorted = $derived(
     [...sources].sort(
       (a, b) => a.priority - b.priority || a.name.localeCompare(b.name),
@@ -198,7 +203,11 @@
     go({ kind: 'catalog', category: 'all' });
   }
 
-  async function install(model: SearchHit) {
+  async function install(
+    model: SearchHit,
+    files: ModelFile[] = model.entry.manifest.files,
+  ) {
+    if (leaving(model.id, model.entry.manifest.name)) return;
     const existing = downloads.find((d) => d.id === model.id);
     if (existing && existing.state !== 'stopped') return;
     downloads = existing
@@ -206,7 +215,7 @@
       : activate([
           ...downloads,
           {
-            ...queued(model.id, model.entry.manifest, Date.now()),
+            ...queued(model.id, model.entry.manifest.name, files, Date.now()),
             official: linked?.id === model.id,
           },
         ]);
@@ -214,10 +223,13 @@
   }
   async function download(id: string, name: string) {
     try {
-      const ref = `tornad:${id}`;
-      if (downloads.find((d) => d.id === id)?.official)
-        await api.install(ref, true);
-      else await api.install(ref);
+      const row = downloads.find((d) => d.id === id);
+      if (!row) return;
+      await api.install(
+        `tornad:${id}`,
+        row.files.map((f) => f.path),
+        !!row.official,
+      );
       downloads = activate(downloads.filter((d) => d.id !== id));
       say(`${name} is ready`);
     } catch (e) {
@@ -234,6 +246,7 @@
     api.cancel(`tornad:${d.id}`).catch(fail);
   }
   function resumeDownload(d: Download) {
+    if (leaving(d.id, d.name)) return;
     downloads = resume(downloads, d.id, Date.now());
     if (linked?.id === d.id)
       downloads = downloads.map((item) =>
@@ -243,7 +256,7 @@
   }
   async function discard(d: Download) {
     try {
-      const removed = await api.remove(`tornad:${d.id}`);
+      const removed = await api.discard(d.id);
       downloads = downloads.filter((x) => x.id !== d.id);
       say(
         `Deleted the downloaded part of ${d.name} · ${formatBytes(removed.freed)} freed`,
@@ -252,12 +265,33 @@
       fail(e);
     }
   }
+  // A removal waits for the running transfer, which can take hours. A download that starts
+  // meanwhile would bring the model back.
+  const removing = new SvelteSet<string>();
+  function leaving(id: string, name: string): boolean {
+    if (!removing.has(id)) return false;
+    say(`${name} is being removed. Try again once it is gone.`);
+    return true;
+  }
   async function remove(id: string, name: string) {
+    if (leaving(id, name)) return;
+    removing.add(id);
     try {
+      // An addition still to come would hold this up, then bring its files back.
+      if (downloads.some((d) => d.id === id && d.state !== 'stopped')) {
+        downloads = stop(downloads, id);
+        await api.cancel(`tornad:${id}`);
+      }
       const removed = await api.remove(`tornad:${id}`);
+      // That also freed what the addition had received.
+      downloads = activate(downloads.filter((d) => d.id !== id));
+      // The page must not offer to add files to it until the library is read again.
+      installed = installed.filter((m) => m.id !== id);
       say(`Removed ${name} · ${formatBytes(removed.freed)} freed`);
     } catch (e) {
       fail(e);
+    } finally {
+      removing.delete(id);
     }
     await refresh();
   }
@@ -524,9 +558,9 @@
     {/if}
     {#if opened}
       <div class="content">
-        {#if linked && !installedIds.has(opened.id) && !downloads.some((d) => d.id === opened?.id)}
+        {#if linked && !installations.has(opened.id) && !downloads.some((d) => d.id === opened?.id)}
           <div class="sharing-note">
-            All files will be saved to Library. {status.sharing
+            Files are saved to Library. {status.sharing
               ? 'Sharing starts after verification. You can turn it off in Library.'
               : `Sharing is ${sharingLabel(status, false).toLowerCase()}.`}
           </div>
@@ -534,7 +568,7 @@
         {#key opened.id}
           <ModelView
             model={opened}
-            installed={installedIds.has(opened.id)}
+            installed={installations.get(opened.id)}
             download={downloads.find((d) => d.id === opened?.id)}
             seeders={seedersOf(opened.id)}
             oninstall={install}
@@ -602,11 +636,11 @@
               models={visible}
               bind:query
               bind:category={view.category}
-              installed={installedIds}
+              installed={installations}
               {downloads}
               {seeders}
               onopen={open}
-              oninstall={install}
+              oninstall={(model) => install(model)}
               onstop={stopDownload}
               onresume={resumeDownload}
               ondiscard={discard}

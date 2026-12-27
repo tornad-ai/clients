@@ -35,6 +35,8 @@ vi.mock('../src/lib/api', () => ({
     seeders: async () => null,
     install: vi.fn(),
     remove: vi.fn(),
+    discard: vi.fn(),
+    cancel: vi.fn(),
     info: vi.fn(),
     openFolder: vi.fn(),
     setModelSharing: vi.fn(),
@@ -93,7 +95,11 @@ test('scoped Get pins the selected version even when the name is shadowed', asyn
   expect(await screen.findByRole('heading', { name: 'second' })).toBeTruthy();
   await waitFor(() => expect(api.search).toHaveBeenCalledWith('', 'second'));
   await click('Get team/Sketch');
-  expect(api.install).toHaveBeenCalledWith('tornad:' + second.id);
+  expect(api.install).toHaveBeenCalledWith(
+    'tornad:' + second.id,
+    ['sample.json'],
+    false,
+  );
 });
 
 test('model details hide legacy mirror boilerplate without editing the signed manifest', async () => {
@@ -168,6 +174,150 @@ test('an installed model outside the catalog opens by ID and removal needs confi
   await click(/^team\/Sketch/);
   expect(api.info).toHaveBeenCalledWith('tornad:' + second.id);
   expect(await screen.findByText('sample.json')).toBeTruthy();
+});
+
+/** A model with two builds of the same weights. */
+function builds() {
+  const model = hit('first', first.id);
+  model.entry.manifest.files = [
+    { path: 'README.md', hash: 'a'.repeat(64), size: 1000 },
+    { path: 'Q4.gguf', hash: 'b'.repeat(64), size: 4e9 },
+    { path: 'Q6.gguf', hash: 'c'.repeat(64), size: 6e9 },
+  ];
+  const part: Installed = {
+    ...installation,
+    id: model.id,
+    manifest: model.entry.manifest,
+    files: ['README.md', 'Q4.gguf'],
+  };
+  vi.mocked(api.search).mockResolvedValue([model]);
+  return { model, part };
+}
+const box = (name: string) =>
+  screen.findByRole<HTMLInputElement>('checkbox', { name });
+
+test('only the selected files are downloaded, and the others can follow', async () => {
+  const { model, part } = builds();
+  let complete!: (result: Installed) => void;
+  vi.mocked(api.install).mockReturnValue(
+    new Promise((resolve) => (complete = resolve)),
+  );
+  render(App);
+  await click(/^Sketch team/);
+  await button('Download · 10 GB');
+  await fireEvent.click(await box('Select all files'));
+  expect((await button('Select a file')).hasAttribute('disabled')).toBe(true);
+  await fireEvent.click(await box('README.md'));
+  await button('Download 1 file · 1 KB');
+  await fireEvent.click(await box('Q4.gguf'));
+  expect((await box('Select all files')).indeterminate).toBe(true);
+  await click('Download 2 files · 4 GB');
+  expect(api.install).toHaveBeenCalledWith(
+    'tornad:' + model.id,
+    ['README.md', 'Q4.gguf'],
+    false,
+  );
+  // The choice of a running download cannot change.
+  expect((await box('Q6.gguf')).disabled).toBe(true);
+
+  vi.mocked(api.installed).mockResolvedValue([part]);
+  complete(part);
+  expect(await screen.findByText('2 of 3 files')).toBeTruthy();
+  expect(
+    screen.queryByRole('button', { name: /^(Add \d|Download ·)/ }),
+  ).toBeNull();
+  const there = await box('Q4.gguf');
+  expect([there.checked, there.disabled]).toEqual([true, true]);
+  await fireEvent.click(await box('Q6.gguf'));
+  await click('Add 1 file · 6 GB');
+  expect(api.install).toHaveBeenLastCalledWith(
+    'tornad:' + model.id,
+    ['Q6.gguf'],
+    false,
+  );
+});
+
+test('deleting a stopped addition keeps the installed files', async () => {
+  const { model, part } = builds();
+  vi.mocked(api.installed).mockResolvedValue([part]);
+  vi.mocked(api.install).mockRejectedValue('Publisher offline');
+  vi.mocked(api.discard).mockResolvedValue({ models: [], freed: 10 });
+  render(App);
+  await click(/^Partial/);
+  await fireEvent.click(await box('Q6.gguf'));
+  await click(/^Add 1 file/);
+  await click('Delete the downloaded part of team/Sketch');
+  expect(api.discard).toHaveBeenCalledWith(model.id);
+  expect(api.remove).not.toHaveBeenCalled();
+  expect(await button('Open folder')).toBeTruthy();
+});
+
+test('removing a model stops its addition first', async () => {
+  const { model, part } = builds();
+  vi.mocked(api.installed).mockResolvedValue([part]);
+  let end!: (reason: string) => void;
+  vi.mocked(api.install).mockReturnValue(
+    new Promise((_, reject) => (end = reject)),
+  );
+  vi.mocked(api.cancel).mockImplementation(async () => {
+    end('stopped; get the model again to resume');
+  });
+  vi.mocked(api.remove).mockImplementation(async () => {
+    vi.mocked(api.installed).mockResolvedValue([]);
+    return { models: [], freed: 4e9 };
+  });
+  render(App);
+  await click(/^Partial/);
+  await fireEvent.click(await box('Q6.gguf'));
+  await click(/^Add 1 file/);
+  await click('Remove from library');
+  await click('Confirm removal');
+  await button('Download · 10 GB');
+  expect(api.cancel).toHaveBeenCalledWith('tornad:' + model.id);
+  expect(vi.mocked(api.cancel).mock.invocationCallOrder[0]).toBeLessThan(
+    vi.mocked(api.remove).mock.invocationCallOrder[0]!,
+  );
+  expect(screen.queryByRole('button', { name: /^(Stop|Resume)/ })).toBeNull();
+});
+
+test('a download cannot start while its model is being removed', async () => {
+  const { model, part } = builds();
+  vi.mocked(api.installed).mockResolvedValue([part]);
+  let removed!: (result: { models: Installed[]; freed: number }) => void;
+  vi.mocked(api.remove).mockReturnValue(
+    new Promise((resolve) => (removed = resolve)),
+  );
+  vi.mocked(api.install).mockResolvedValue(part);
+  render(App);
+  await click(/^Partial/);
+  await fireEvent.click(await box('Q6.gguf'));
+  await click('Remove from library');
+  await click('Confirm removal');
+  await click(/^Add 1 file/);
+  expect(await screen.findByText(/is being removed/)).toBeTruthy();
+  expect(api.install).not.toHaveBeenCalled();
+
+  // The library is still being read, and the page knows already.
+  vi.mocked(api.installed).mockReturnValue(new Promise(() => {}));
+  removed({ models: [], freed: 4e9 });
+  await click(/^Download ·|^Download \d/);
+  expect(api.install).toHaveBeenCalledOnce();
+  expect(vi.mocked(api.install).mock.calls[0]![0]).toBe('tornad:' + model.id);
+});
+
+test('Library counts what is installed, not the whole model', () => {
+  const { part } = builds();
+  render(Library, {
+    installed: [part],
+    problems: [],
+    onopen: vi.fn(),
+    onshare: vi.fn(),
+    onremove: vi.fn(),
+    onfolder: vi.fn(),
+    ondiscover: vi.fn(),
+  });
+  expect(screen.getByText('2 of 3 files · Version 1')).toBeTruthy();
+  expect(screen.getByText('1 · 4 GB')).toBeTruthy();
 });
 
 test('density preference and local discovery mode are visible in settings', async () => {
@@ -283,7 +433,11 @@ test('a click on model metadata opens its own row and leaves Get independent', a
 
   await click('Back to Discover');
   await click('Get team/Sketch');
-  expect(api.install).toHaveBeenCalledWith('tornad:' + first.id);
+  expect(api.install).toHaveBeenCalledWith(
+    'tornad:' + first.id,
+    ['sample.json'],
+    false,
+  );
   expect(screen.queryByRole('button', { name: 'Back to Discover' })).toBeNull();
 });
 

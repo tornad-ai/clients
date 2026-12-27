@@ -14,7 +14,9 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot};
-use tornad_client::{Client, Event, Installed, ModelDetail, Paths, Removed, SearchHit, SourceView};
+use tornad_client::{
+    Client, DownloadOptions, Event, Installed, ModelDetail, Paths, Removed, SearchHit, SourceView,
+};
 
 /// Name written in the home lock, so the CLI can say who holds it.
 const OWNER: &str = "tornad studio";
@@ -44,7 +46,10 @@ pub enum Request {
     SeederUrls(Reply<Vec<String>>),
     Status(Reply<Status>),
     Remove(String, Reply<Removed>),
-    Install(String, bool, Reply<Installed>),
+    /// The model, whether only the official source can name it, and the files to get.
+    Install(String, bool, Vec<String>, Reply<Installed>),
+    /// Free what a stopped download left. Installed files stay.
+    Discard(tornad_client::ContentId, Reply<Removed>),
     Cancel(String, Reply<()>),
     Sync(Reply<()>),
     AddSource(String, String, Reply<()>),
@@ -470,7 +475,7 @@ async fn write(
                 Busy::Interrupted => {}
             }
         }
-        Request::Install(model, pinned, reply) => {
+        Request::Install(model, pinned, files, reply) => {
             let source = if pinned {
                 match official(client.sources()) {
                     Ok(alias) => Some(alias),
@@ -486,8 +491,12 @@ async fn write(
             let until = async {
                 let _ = fired.await;
             };
-            let work =
-                client.get_until(&model, source.as_deref(), &[], None, until, state.emitter());
+            let options = DownloadOptions {
+                only: source.as_deref(),
+                files: Some(&files),
+                ..DownloadOptions::default()
+            };
+            let work = client.download(&model, options, until, state.emitter());
             match busy(client, state, work, None, Some((&model, fire)), rx, queue).await {
                 Busy::Done(result) => answer(reply, result),
                 Busy::Interrupted => {}
@@ -518,6 +527,7 @@ async fn write(
             answer(reply, crate::publishing::send(client, &alias, &id).await);
         }
         Request::Remove(model, reply) => changed(state, reply, client.remove(&model).await),
+        Request::Discard(id, reply) => answer(reply, client.discard(id).await),
         Request::Cancel(model, reply) => {
             drop_queued(queue, &model);
             let _ = reply.send(Ok(()));
@@ -583,7 +593,7 @@ fn drop_queued(queue: &mut VecDeque<Request>, model: &str) {
     let mut kept = VecDeque::with_capacity(queue.len());
     for request in queue.drain(..) {
         match request {
-            Request::Install(queued, _, reply) if queued == model => {
+            Request::Install(queued, _, _, reply) if queued == model => {
                 let _ = reply.send(Err(tornad_client::Error::Cancelled.to_string()));
             }
             other => kept.push_back(other),
@@ -614,11 +624,11 @@ fn refuse(request: Request, reason: &str) {
         Request::Search(_, _, r) => drop(r.send(Err(reason))),
         Request::Info(_, r) | Request::Release(_, r) => drop(r.send(Err(reason))),
         Request::Installed(r) => drop(r.send(Err(reason))),
-        Request::Remove(_, r) => drop(r.send(Err(reason))),
+        Request::Remove(_, r) | Request::Discard(_, r) => drop(r.send(Err(reason))),
         Request::Sources(r) => drop(r.send(Err(reason))),
         Request::SeederUrls(r) => drop(r.send(Err(reason))),
         Request::Status(r) => drop(r.send(Err(reason))),
-        Request::Install(_, _, r) => drop(r.send(Err(reason))),
+        Request::Install(_, _, _, r) => drop(r.send(Err(reason))),
         Request::Sync(r)
         | Request::Cancel(_, r)
         | Request::AddSource(_, _, r)

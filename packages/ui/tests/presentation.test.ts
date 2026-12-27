@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   availabilityLabel,
+  fileCount,
+  filesSize,
+  installedFiles,
   sourceStatus,
   namespace,
   formatCount,
@@ -36,6 +39,23 @@ describe('pure presentation', () => {
   ] as const)('bounds progress %s / %s', (bytes, total, expected) =>
     expect(progressPercent(bytes, total)).toBe(expected),
   );
+  it('counts the installed files, not those of the whole model', () => {
+    const { manifest } = models[1]!.entry;
+    const file = { path: 'a.gguf', hash: 'a'.repeat(64), size: 5 };
+    const model = {
+      id: models[1]!.id,
+      manifest: { ...manifest, files: [file, { ...file, path: 'b', size: 7 }] },
+      path: '/models/a',
+      managed: true,
+    };
+    expect(fileCount(model)).toBe('2 files');
+    expect(filesSize(installedFiles(model))).toBe(12);
+    const part = { ...model, files: ['a.gguf'] };
+    expect(fileCount(part)).toBe('1 of 2 files');
+    expect(installedFiles(part)).toEqual([file]);
+    const small = { ...model, manifest: { ...manifest, files: [file] } };
+    expect(fileCount(small)).toBe('1 file');
+  });
   it('does not confuse unknown availability with zero', () => {
     expect(availabilityLabel(null)).not.toBe(availabilityLabel(0));
   });

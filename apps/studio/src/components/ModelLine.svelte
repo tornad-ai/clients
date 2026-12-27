@@ -1,8 +1,10 @@
 <script lang="ts">
   import {
+    fileCount,
     formatBytes,
     modelName,
     taskLabel,
+    type Installed,
     type SearchHit,
   } from '@tornad/ui';
   import { taskOf } from '../lib/catalog';
@@ -24,7 +26,7 @@
   }: {
     model: SearchHit;
     bytes: number;
-    installed: boolean;
+    installed: Installed | undefined;
     download: Download | undefined;
     seeders: number | null;
     onopen: (m: SearchHit) => void;
@@ -76,9 +78,13 @@
       {#if installed}
         <button
           class="done"
-          title="View installed model"
+          title={installed.files
+            ? fileCount(installed) + ' installed'
+            : 'View installed model'}
           onclick={() => onopen(model)}
-          ><Icon name="check" size="15" />Installed</button
+          ><Icon name="check" size="15" />{installed.files
+            ? 'Partial'
+            : 'Installed'}</button
         >
       {:else}
         <button
