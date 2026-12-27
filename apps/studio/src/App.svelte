@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { SvelteSet } from 'svelte/reactivity';
   import {
     formatBytes,
     type Installed,
@@ -206,6 +207,7 @@
     model: SearchHit,
     files: ModelFile[] = model.entry.manifest.files,
   ) {
+    if (leaving(model.id, model.entry.manifest.name)) return;
     const existing = downloads.find((d) => d.id === model.id);
     if (existing && existing.state !== 'stopped') return;
     downloads = existing
@@ -244,6 +246,7 @@
     api.cancel(`tornad:${d.id}`).catch(fail);
   }
   function resumeDownload(d: Download) {
+    if (leaving(d.id, d.name)) return;
     downloads = resume(downloads, d.id, Date.now());
     if (linked?.id === d.id)
       downloads = downloads.map((item) =>
@@ -262,7 +265,17 @@
       fail(e);
     }
   }
+  // A removal waits for the running transfer, which can take hours. A download that starts
+  // meanwhile would bring the model back.
+  const removing = new SvelteSet<string>();
+  function leaving(id: string, name: string): boolean {
+    if (!removing.has(id)) return false;
+    say(`${name} is being removed. Try again once it is gone.`);
+    return true;
+  }
   async function remove(id: string, name: string) {
+    if (leaving(id, name)) return;
+    removing.add(id);
     try {
       // An addition still to come would hold this up, then bring its files back.
       if (downloads.some((d) => d.id === id && d.state !== 'stopped')) {
@@ -275,6 +288,8 @@
       say(`Removed ${name} · ${formatBytes(removed.freed)} freed`);
     } catch (e) {
       fail(e);
+    } finally {
+      removing.delete(id);
     }
     await refresh();
   }

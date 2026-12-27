@@ -60,7 +60,8 @@ They ignore this file: they list such a model like any other, do not share it, a
 damaged. If one of them installs the whole version there again, `get --include "*"` finds the
 files and counts the model as complete. The file is written before the registry,
 so nobody reads a new partial model as a complete one, and an entry without installation counts
-for nothing. A later choice adds files: they are verified next to the folder, then moved in.
+for nothing. A later choice adds files: they are verified in a hidden folder inside, then moved to their
+place. A link inside the folder is refused, but the folder itself can be one.
 A file that is already in their place is kept if it has the right bytes, and otherwise stops
 the download. `get` without a choice keeps the files of an installation, because it is also
 how the CLI changes the sharing choice.
@@ -68,6 +69,10 @@ how the CLI changes the sharing choice.
 A partial model shares its manifest and the files it has, but it is not in the seeder
 reports. Indexers count a version, prove its largest file only, and send readers to that
 seeder for any file. Listing partial seeders needs a change of the report and of the site.
+
+An export leaves its anchor before the model is installed. Until then an empty file in
+`data/node/unclaimed/` marks it, so that `remove` and `discard` can free what an unfinished
+download left, and still keep the files that a publication shares.
 
 The filesystem store exports with iroh-blobs `ExportMode::TryReference` into a
 stable `data/node/exports/<blob-hash>` anchor, then hard-links that inode into the

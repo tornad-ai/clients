@@ -317,3 +317,82 @@ async fn an_unreadable_choice_is_an_error_and_an_old_one_is_ignored() {
     std::fs::write(&path, saved).unwrap();
     origin.assert_files(&client, &entry.path, &[Q4]);
 }
+
+/// An export takes the file out of the store before the model is installed.
+#[tokio::test]
+async fn an_addition_that_fails_at_the_end_can_be_freed() {
+    let (mut origin, home) = (Origin::new(256 * 1024).await, tempfile::tempdir().unwrap());
+    let client = open(home.path());
+    let folder = origin.get(&client, Some(&[Q4]), None).await.unwrap().path;
+    let options = DownloadOptions {
+        from: &[origin.address()],
+        files: Some(&[Q6.into()]),
+        ..DownloadOptions::default()
+    };
+    let id = origin.id.share_id();
+    let adding = client.download(&id, options, std::future::pending(), |event| {
+        if matches!(event, Event::Finished { name } if name == Q6) {
+            std::fs::write(folder.join(Q6), "notes").unwrap();
+        }
+    });
+    let refused = adding.await.unwrap_err().to_string();
+    assert!(refused.contains("created during the download"), "{refused}");
+    origin.leave().await;
+    let anchor = |path| {
+        let hash = origin.hash(path).to_string();
+        home.path().join("data/node/exports").join(hash)
+    };
+    assert!(anchor(Q6).exists());
+
+    client.discard(origin.id).await.unwrap();
+    assert!(!anchor(Q6).exists() && !stored(home.path(), origin.hash(Q6)).await);
+    assert!(anchor(Q4).exists() && stored(home.path(), origin.hash(Q4)).await);
+    assert_eq!(std::fs::read(folder.join(Q6)).unwrap(), b"notes");
+    let left = std::fs::read_dir(home.path().join("data/node/unclaimed")).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+#[tokio::test]
+async fn an_addition_goes_to_the_same_folder_each_time() {
+    let (mut origin, home) = (Origin::new(256 * 1024).await, tempfile::tempdir().unwrap());
+    let client = open(home.path());
+    let first = origin.get(&client, Some(&[Q4]), None).await.unwrap().path;
+    let second = home.path().join("second");
+    let other = origin.get(&client, Some(&[Q4]), Some(&second)).await;
+    other.unwrap();
+    for _ in 0..2 {
+        let entry = origin.get(&client, Some(&[Q6]), None).await.unwrap();
+        assert_eq!(entry.path, first);
+        assert_eq!(client.list().unwrap()[0].path, first);
+    }
+    origin.assert_files(&client, &first, &[Q4, Q6]);
+    origin.assert_files(&client, &second, &[Q4]);
+    origin.leave().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_in_the_folder_is_refused_but_the_folder_can_be_one() {
+    use std::os::unix::fs::symlink;
+    let (mut origin, home) = (Origin::new(256 * 1024).await, tempfile::tempdir().unwrap());
+    let client = open(home.path());
+    let folder = origin.get(&client, Some(&[Q4]), None).await.unwrap().path;
+    let (moved, shared) = (home.path().join("moved"), home.path().join("shared"));
+    std::fs::rename(&folder, &moved).unwrap();
+    symlink(&moved, &folder).unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    symlink(&shared, folder.join("vae")).unwrap();
+
+    let refused = origin.get(&client, Some(&["vae/*"]), None).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("is not a folder"), "{refused}");
+    assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
+    origin.assert_files(&client, &folder, &[Q4]);
+
+    std::fs::remove_file(folder.join("vae")).unwrap();
+    origin.get(&client, Some(&["*"]), None).await.unwrap();
+    origin.assert_files(&client, &folder, &[README, Q4, Q6, CONFIG]);
+    assert!(folder.is_symlink());
+    assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 4);
+    origin.leave().await;
+}

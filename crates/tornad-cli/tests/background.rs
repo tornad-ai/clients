@@ -166,6 +166,31 @@ fn chosen_files_add_to_an_installation() {
     assert!(folder.join("notes.txt").is_file());
 }
 
+#[test]
+fn a_part_of_a_model_says_when_the_running_worker_may_not_share_it() {
+    let (source, ids) = demo_source();
+    let origin = source.ready();
+    let home = Home::new();
+    home.ok(&["seed", "--background"]);
+    let from = origin["address"].as_str().unwrap();
+    let get = |pattern| {
+        // The answer of a worker from before it said its version.
+        let mut status = home.ready();
+        status.as_object_mut().unwrap().remove("version");
+        let file = home.0.path();
+        let file = file.join("home with spaces/data/seeder/status.json");
+        fs::write(&file, status.to_string()).unwrap();
+        let got = home.run(&["get", &ids[1], "--from", from, "--include", pattern]);
+        assert!(got.status.success());
+        [got.stdout, got.stderr]
+            .map(|text| String::from_utf8(text).unwrap())
+            .concat()
+            .contains("another version")
+    };
+    assert!(get("*.json"));
+    assert!(!get("*"));
+}
+
 /// Replacing the program leaves the old worker running, and up to 0.2.0 it knows no limit.
 #[test]
 fn a_limit_says_when_the_running_worker_may_ignore_it() {

@@ -391,6 +391,17 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
                     "{files} installed. Use get --include \"*\" for the rest. Catalogs count only complete models as shared."
                 );
             }
+            // A worker up to 0.3.0 expects every file, and calls this model damaged.
+            if installed.files.is_some()
+                && installed.shared == Some(true)
+                && access.as_ref().is_some_and(|access| access.other_version)
+            {
+                progress.event(tornad_client::Event::Warning {
+                    message: format!(
+                        "{OTHER_SEEDER} not share a part of a model. {RESTART_SEEDER}"
+                    ),
+                });
+            }
             service.after_download(cli, access, &installed).await?;
             output::result(
                 &installed,
@@ -580,6 +591,8 @@ async fn run(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+const OTHER_SEEDER: &str = "The background seeder comes from another version and may";
+const RESTART_SEEDER: &str = "Run tornad seed --stop, then tornad seed --background.";
 fn print_upload_limit(
     limit: Option<std::num::NonZeroU64>,
     restart: bool,
@@ -594,10 +607,7 @@ fn print_upload_limit(
     };
     let mut result = serde_json::json!({ "upload_limit": limit });
     if restart {
-        text.push_str(
-            "The background seeder comes from another version and may ignore this. \
-             Run tornad seed --stop, then tornad seed --background.\n",
-        );
+        text.push_str(&format!("{OTHER_SEEDER} ignore this. {RESTART_SEEDER}\n"));
         result["restart_needed"] = true.into();
     }
     output::result(&result, &text, json)

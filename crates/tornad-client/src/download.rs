@@ -333,9 +333,13 @@ impl Client {
             // Download into the store first, so a stopped or failed get leaves no directory.
             super::transfer::download_files(&node, &missing, &providers, &mut emit).await?;
             std::fs::create_dir_all(parent)?;
-            let staging = tempfile::Builder::new()
-                .prefix(".tornad-")
-                .tempdir_in(parent)?;
+            let mut staging = tempfile::Builder::new();
+            staging.prefix(".tornad-");
+            // A move needs one volume, and an installed folder can be a link to another one.
+            let staging = staging.tempdir_in(match current {
+                Some(_) => &destination,
+                None => parent,
+            })?;
             for file in &missing {
                 let path = staging.path().join(&file.path);
                 node.export(file.hash, &path).await?;
@@ -353,7 +357,7 @@ impl Client {
             let managed = if let Some(index) = current {
                 let targets = missing.iter().map(|file| destination.join(&file.path));
                 for target in targets.clone() {
-                    if std::fs::symlink_metadata(&target).is_ok() {
+                    if occupied(&destination, &target)? {
                         return Err(Error::Invalid(format!(
                             "{} was created during the download; move it away, then get the model again",
                             target.display()
@@ -387,9 +391,16 @@ impl Client {
                 shared: Some(shared),
             };
             set_sharing(&mut installed, id, shared);
-            installed.retain(|e| e.id != id || e.path != entry.path);
-            installed.push(entry.clone());
+            if let Some(index) = current {
+                // In its place: a version can be in several folders, and the first one counts.
+                installed[index] = entry.clone();
+            } else {
+                installed.retain(|e| e.id != id || e.path != entry.path);
+                installed.push(entry.clone());
+            }
             self.save_installed(&installed)?;
+            // The model is installed. A mark that stays only lets `remove` free the file.
+            let _ = Node::claim(&self.paths.node(), entry.present().map(|file| file.hash));
             Ok::<_, Error>(entry)
         };
         // Dropping the work mid-transfer is safe: verified bytes are tagged and the staging
@@ -568,13 +579,13 @@ impl Client {
             hashes
         };
         let (gone, needed) = (hashes(gone), hashes(keep));
-        let exports = self.paths.node().join("exports");
+        let node = self.paths.node();
         let mut doomed: Vec<_> = std::iter::once(id)
             .chain(manifest.files.iter().map(|f| f.hash))
             .filter(|hash| !published.contains(hash) && !needed.contains(hash))
-            // Not installed: only bytes a download left. An export anchor means the file is
-            // shared from a local folder (push, mirror), which nobody asked to touch.
-            .filter(|hash| gone.contains(hash) || !exports.join(hash.to_string()).exists())
+            // Not installed: only bytes a download left. The store can also keep a file for a
+            // local folder that is shared (push, mirror), which nobody asked to touch.
+            .filter(|hash| gone.contains(hash) || !Node::keeps(&node, *hash))
             .collect();
         doomed.sort();
         doomed.dedup();
@@ -610,10 +621,9 @@ impl Client {
         let mut there = HashSet::new();
         for file in files {
             let path = folder.join(&file.path);
-            match std::fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                found => found?,
-            };
+            if !occupied(folder, &path)? {
+                continue;
+            }
             let same = verify_directory(folder, std::iter::once(file), &self.proven).await;
             same.map_err(|_| {
                 Error::Invalid(format!(
@@ -700,6 +710,26 @@ fn repair(entry: &Installed, installed: &[Installed], e: &Error) -> String {
     format!(
         "{name} is {problem}. {fix}, then restart sharing. If someone else shares it, you can also remove it and download it again{place}"
     )
+}
+/// Whether something is in the place of this file of a model. A link on the way there would
+/// lead a download out of the folder, and sharing refuses it afterwards.
+fn occupied(folder: &Path, target: &Path) -> Result<bool, Error> {
+    let mut above: Vec<_> = target.ancestors().skip(1).collect();
+    above.retain(|path| *path != folder && path.starts_with(folder));
+    for path in above.into_iter().rev().chain([target]) {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Ok(found) if path != target && !found.is_dir() => {
+                return Err(Error::Invalid(format!(
+                    "{} is not a folder; move it away, then get the model again",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(true)
 }
 async fn verify_directory(
     path: &Path,

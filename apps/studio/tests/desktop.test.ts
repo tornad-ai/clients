@@ -280,6 +280,30 @@ test('removing a model stops its addition first', async () => {
   expect(screen.queryByRole('button', { name: /^(Stop|Resume)/ })).toBeNull();
 });
 
+test('a download cannot start while its model is being removed', async () => {
+  const { model, part } = builds();
+  vi.mocked(api.installed).mockResolvedValue([part]);
+  let removed!: (result: { models: Installed[]; freed: number }) => void;
+  vi.mocked(api.remove).mockReturnValue(
+    new Promise((resolve) => (removed = resolve)),
+  );
+  vi.mocked(api.install).mockResolvedValue(part);
+  render(App);
+  await click(/^Partial/);
+  await fireEvent.click(await box('Q6.gguf'));
+  await click('Remove from library');
+  await click('Confirm removal');
+  await click(/^Add 1 file/);
+  expect(await screen.findByText(/is being removed/)).toBeTruthy();
+  expect(api.install).not.toHaveBeenCalled();
+
+  vi.mocked(api.installed).mockResolvedValue([]);
+  removed({ models: [], freed: 4e9 });
+  await click(/^Download ·|^Download \d/);
+  expect(api.install).toHaveBeenCalledOnce();
+  expect(vi.mocked(api.install).mock.calls[0]![0]).toBe('tornad:' + model.id);
+});
+
 test('Library counts what is installed, not the whole model', () => {
   const { part } = builds();
   render(Library, {
